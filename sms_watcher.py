@@ -1326,10 +1326,14 @@ def notify_events():
         prev = st["notify_order_status"].get(o["id"])
         cur = o.get("status") or ""
         if prev is None:
+            _det = o.get("buyerDetails") or o.get("buyerInfo") or []
+            _det_txt = "".join(
+                f"\n📝 {x.get('label')}: {x.get('value')}"
+                for x in _det if isinstance(x, dict) and x.get("label"))
             queue_bot_msg(f"🛒 নতুন অর্ডার এসেছে!\n📦 {o.get('title') or ''}"
                           f" ×{o.get('qty') or 1} — ৳{o.get('price')}\n"
                           f"👤 {o.get('userName') or ''} 🆔 {o.get('tgId') or o.get('uid') or ''}\n"
-                          f"📌 অবস্থা: {cur}")
+                          f"📌 অবস্থা: {cur}" + _det_txt)
             log(f"admin notified new order {o['id']}")
         elif cur != prev and cur in ("delivered", "done", "rejected"):
             queue_bot_msg(f"✅ অর্ডার {cur} হয়েছে\n📦 {o.get('title') or ''} — ৳{o.get('price')}\n"

@@ -1,0 +1,30 @@
+name: MarketNova Store Bot
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/20 * * * *"
+concurrency:
+  group: marketnova-store-bot
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      STOCK_KEY: ${{ secrets.STOCK_KEY }}
+      ADMIN_TG_ID: ${{ secrets.ADMIN_TG_ID }}
+      SELL_ADMIN_ID: ${{ secrets.SELL_ADMIN_ID }}
+      NOTIFY_GROUP_ID: ${{ secrets.NOTIFY_GROUP_ID }}
+      SELL_BOT_TOKEN: ${{ secrets.SELL_BOT_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Run bot + watcher (auto-restart)
+        run: bash run.sh

@@ -22,7 +22,7 @@ from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fsutil import (fs_get, fs_list, fs_put, fs_delete, change_balance,
-                    fs_get_fields, fs_list_fields, fs_query, fs_recent, fs_latest_ut, fs_get_many, fs_recent_full)
+                    fs_get_fields, fs_list_fields, fs_query, fs_put_known, fs_recent, fs_latest_ut, fs_get_many, fs_recent_full)
 
 SELL_DATA = os.environ.get("SELL_DATA_PATH","/home/hatch/workspace/telegram-bot-live/data.json")
 ADMIN_ID = os.environ.get("SELL_ADMIN_ID","")
@@ -866,8 +866,8 @@ def claim_stock_pieces(product_id, qty):
             rest = pieces[len(take):]
             try:
                 if rest:
-                    fs_put("devstore_sellstock", ch["id"], {"pieces": rest},
-                           mask=["pieces"], precondition_ut=ch["_ut"])
+                    fs_put_known("devstore_sellstock", ch["id"], ch,
+                                 {"pieces": rest})
                 else:
                     fs_delete("devstore_sellstock", ch["id"])
                 taken.extend(take); progressed = True

@@ -170,6 +170,24 @@ def fs_put(col, doc_id, obj, mask=None, precondition_ut=None):
                 {"collection": col, "id": doc_id, "data": clean},
                 prefer="return=representation,resolution=merge-duplicates")
 
+def fs_put_known(col, doc_id, existing, fields):
+    """Fast merge-update when caller already has the full doc (from a
+    query): one PATCH with CAS on existing _ut, no extra GET RTT.
+    Returns new updated_at. Raises on CAS conflict."""
+    _cache_clear(col)
+    data = {k: v for k, v in (existing or {}).items() if k not in ("id", "_ut")}
+    data.update({k: v for k, v in fields.items() if v is not None})
+    params = {"collection": f"eq.{col}", "id": f"eq.{doc_id}"}
+    if existing and existing.get("_ut"):
+        params["updated_at"] = f"eq.{existing['_ut']}"
+    rows = _req(_q(**params), "PATCH",
+                {"data": data, "updated_at": datetime.datetime.now(
+                    datetime.timezone.utc).isoformat()},
+                prefer="return=representation")
+    if not rows:
+        raise RuntimeError("CAS precondition failed")
+    return rows[0].get("updated_at")
+
 def fs_delete(col, doc_id):
     _cache_clear(col)
     return _req(_q(collection=f"eq.{col}", id=f"eq.{doc_id}"), "DELETE")

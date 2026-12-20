@@ -329,6 +329,72 @@ def match_deposits(sell, settings=None, pending=None):
         notify_group(approved_text(dep, auto=True))
     return still
 
+
+# --- SMS feed freshness guard (2026-12-20) ---
+# bKash/Nagad SMS reach us only via owner's phone -> sell bot -> local
+# sms_sync_only -> devstore_sms. If that feed is down, "no SMS match"
+# proves nothing, so auto-rejecting would falsely reject real payments.
+# sms_sync_only stamps smsFeedBeat every ~30s; if stale (>90s) unmatched
+# deposits stay pending (duplicates still cancel, exact matches still
+# approve). When feed returns, deposits get a fresh autoRejectMinutes
+# window from the return time before any reject.
+SMS_FEED_STALE_SECONDS = 90
+_feed_state = {"stale": None, "fresh_since": None, "notified": False}
+
+def _sms_feed_status():
+    """(fresh: bool, fresh_since: datetime|None)"""
+    now = datetime.now(timezone.utc)
+    try:
+        w = fs_get_fields("devstore_settings", "watcher",
+                          ["smsFeedBeat", "smsFeedFreshSince"], fresh=True) or {}
+    except Exception as e:
+        log(f"sms feed check error: {e}")
+        return False, None
+    beat = _parse_ts(w.get("smsFeedBeat")) if "_parse_ts" in globals() else None
+    if beat is None:
+        try:
+            beat = datetime.fromisoformat(str(w.get("smsFeedBeat")).replace("Z", "+00:00"))
+        except Exception:
+            beat = None
+    if beat is not None and beat.tzinfo is None:
+        beat = beat.replace(tzinfo=timezone.utc)
+    fresh = bool(beat and (now - beat).total_seconds() <= SMS_FEED_STALE_SECONDS)
+    if fresh:
+        if _feed_state["stale"]:
+            _feed_state["fresh_since"] = now
+            _feed_state["notified"] = False
+            try:
+                fs_put("devstore_settings", "watcher",
+                       {"smsFeedFreshSince": now.isoformat()},
+                       mask=["smsFeedFreshSince"])
+            except Exception:
+                pass
+            log("sms feed back fresh; reject window restarted")
+        elif _feed_state["fresh_since"] is None:
+            fs_since = None
+            try:
+                fs_since = datetime.fromisoformat(
+                    str(w.get("smsFeedFreshSince")).replace("Z", "+00:00"))
+                if fs_since.tzinfo is None:
+                    fs_since = fs_since.replace(tzinfo=timezone.utc)
+            except Exception:
+                fs_since = None
+            # Unknown return time: be safe, window starts now.
+            _feed_state["fresh_since"] = fs_since or now
+    else:
+        if not _feed_state["stale"]:
+            log(f"sms feed STALE (last beat {w.get('smsFeedBeat')}); "
+                f"auto-reject paused, deposits stay pending")
+        if not _feed_state["notified"]:
+            _feed_state["notified"] = True
+            notify_group("⚠️ ডেভেলপার স্টোর: SMS ফিড বন্ধ আছে\n"
+                         "ডিপোজিট অটো-রিজেক্ট থামিয়ে রাখা হয়েছে, আসল "
+                         "টাকার ডিপোজিট ভুল করে বাতিল হবে না। ফোন চালু + "
+                         "ডেটা অন আছে কিনা দেখুন। ফিড ফিরলে মিলিয়ে "
+                         "কনফার্ম/রিজেক্ট হবে।")
+    _feed_state["stale"] = not fresh
+    return fresh, _feed_state["fresh_since"]
+
 def expire_deposits(settings=None, pending=None):
     """Admin-set auto-reject time (settings.autoRejectMinutes, default
     0/OFF = never auto-reject, stays pending for manual decision).
@@ -350,6 +416,9 @@ def expire_deposits(settings=None, pending=None):
         return  # auto off = manual confirm only; never auto-reject his queue
     if pending is None:
         pending = pending_deposits()
+    fresh, fresh_since = _sms_feed_status()
+    if not fresh:
+        return  # feed down: never false-reject a real payment
     now = datetime.now(timezone.utc)
     for dep in pending:
         if dep.get("status") != "pending":
@@ -361,7 +430,10 @@ def expire_deposits(settings=None, pending=None):
             continue
         if created_dt.tzinfo is None:
             created_dt = created_dt.replace(tzinfo=timezone.utc)
-        if (now - created_dt).total_seconds() < minutes * 60:
+        deadline_base = created_dt
+        if fresh_since and created_dt < fresh_since:
+            deadline_base = fresh_since  # fresh 1-min window after feed returns
+        if (now - deadline_base).total_seconds() < minutes * 60:
             continue
         try:
             fs_put("devstore_deposits", dep["id"],

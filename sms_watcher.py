@@ -840,11 +840,9 @@ def deliver_sell_order(order, items, file_part=None):
         if not ok:
             log(f"delivery part {idx + 1}/{total_parts} failed order {order.get('id')}; will retry")
             return False
-        try:
-            fs_put("devstore_orders", order["id"],
-                   {"botSentParts": idx + 1}, mask=["botSentParts"])
-        except Exception as e:
-            log(f"botSentParts save failed {order.get('id')}: {e}")
+        if idx + 1 < total_parts:
+            _mark_async("devstore_orders", order["id"],
+                        {"botSentParts": idx + 1})
     _mark_async("devstore_orders", order["id"],
                 {"botSent": True, "resendRequested": False, "botSentParts": 0,
                  "deliveryError": ""})
@@ -855,8 +853,9 @@ def claim_stock_pieces(product_id, qty):
     for _ in range(6):
         if len(taken) >= qty:
             break
-        chunks = [c for c in fs_list("devstore_sellstock")
-                  if c.get("productId") == product_id and c.get("pieces")]
+        chunks = [c for c in fs_query("devstore_sellstock",
+                  [("productId", product_id)], None, limit=200)
+                  if c.get("pieces")]
         chunks.sort(key=lambda c: str(c.get("createdAt") or ""))
         progressed = False
         for ch in chunks:
@@ -878,11 +877,15 @@ def claim_stock_pieces(product_id, qty):
         if not progressed:
             break
     if taken:
-        prod = fs_get("devstore_sellproducts", product_id)
-        if prod:
-            fs_put("devstore_sellproducts", product_id,
-                   {"stockCount": max(0, int(prod.get("stockCount") or 0) - len(taken))},
-                   mask=["stockCount"])
+        def _dec(n=len(taken)):
+            try:
+                prod = fs_get("devstore_sellproducts", product_id, fresh=True)
+                if prod:
+                    fs_put("devstore_sellproducts", product_id,
+                           {"stockCount": max(0, int(prod.get("stockCount") or 0) - n)},
+                           mask=["stockCount"])
+            except Exception as e: log(f"stockCount dec failed: {e}")
+        threading.Thread(target=_dec, daemon=True).start()
     return taken
 
 def _restore_plan_stock(order, qty):
@@ -944,6 +947,20 @@ def process_sell_orders(orders=None):
             continue
         # Auto (sheet-stock) order: claim encrypted pieces, deliver.
         if o.get("option") == "instant" and o.get("status") == "pending-delivery":
+            # RACE FIX 2026-12-21: no stock key on this host -> never claim
+            # stock/reject/refund; local delivery_only (has key) handles it.
+            if not stock_key():
+                continue
+            # CAS-claim order BEFORE claiming stock so local+GitHub cannot
+            # both process (double refund seen 2026-12-21).
+            try:
+                fs_put("devstore_orders", o["id"],
+                       {"status": "delivering", "botSent": True,
+                        "deliveryClaimBy": "watcher"},
+                       mask=["status", "botSent", "deliveryClaimBy"],
+                       precondition_ut=o.get("_ut"))
+            except Exception:
+                continue
             qty = int(o.get("qty") or 1)
             enc_items = claim_stock_pieces(o.get("productId"), qty)
             if len(enc_items) < qty:
@@ -968,7 +985,19 @@ def process_sell_orders(orders=None):
                 continue
             items = [decrypt_piece(x) for x in enc_items]
             if any(x is None for x in items):
-                log(f"sell order {o['id']} decrypt failed, leaving pending")
+                # restore claimed pieces; never lose stock on decrypt fail
+                fs_put("devstore_sellstock", "stk_" + uuid.uuid4().hex[:12],
+                       {"productId": o.get("productId"), "pieces": enc_items,
+                        "createdAt": datetime.now(Dhaka).isoformat()})
+                prod = fs_get("devstore_sellproducts", o.get("productId"))
+                if prod:
+                    fs_put("devstore_sellproducts", o["productId"],
+                           {"stockCount": int(prod.get("stockCount") or 0) + len(enc_items)},
+                           mask=["stockCount"])
+                fs_put("devstore_orders", o["id"],
+                       {"status": "pending-delivery", "botSent": False},
+                       mask=["status", "botSent"])
+                log(f"sell order {o['id']} decrypt failed, stock restored, pending")
                 continue
             fs_put("devstore_orders", o["id"],
                    {"status": "delivered", "deliveryItemsEnc": enc_items,

@@ -1,0 +1,1268 @@
+#!/usr/bin/env python3
+"""Auto-deposit watcher for Developer Store mini app.
+
+Reuses the owner's existing SMS-forwarder -> private Telegram channel ->
+sell bot (@MarketNovaShopBot) pipeline WITHOUT touching the sell bot:
+this process only READS the sell bot's data.json (atomic-replace writes,
+safe to read) sms_records, syncs them to Firestore devstore_sms, and
+auto-approves pending devstore deposits only on exact full-amount +
+new TrxID match. Suspicious / short / duplicate / no-SMS stays pending.
+
+Cross-shop double-claim guard: a TrxID already present in sell-bot
+deposits (pending or approved) is never auto-credited here; it is
+flagged suspicious and left pending for the owner.
+"""
+import base64, hashlib, hmac, io, json, os, sys, time, subprocess, traceback, urllib.request, uuid, zipfile, threading
+from xml.sax.saxutils import escape as xml_escape
+from datetime import datetime, timezone, timedelta
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fsutil import (fs_get, fs_list, fs_put, fs_delete, change_balance,
+                    fs_get_fields, fs_list_fields, fs_query, fs_recent, fs_latest_ut, fs_get_many, fs_recent_full)
+
+SELL_DATA = os.environ.get("SELL_DATA_PATH","/home/hatch/workspace/telegram-bot-live/data.json")
+ADMIN_ID = os.environ.get("SELL_ADMIN_ID","")
+ADMIN_TG_ID = os.environ.get("ADMIN_TG_ID","")
+# Owner's existing sell-bot admin group/private payment channel: the same
+# place sell-bot deposit audit notifications and PAYMENT_SMS posts arrive.
+# Owner asked (2026-12-18) approved-deposit notifications go THERE, not
+# only to him personally. No new bot wanted; link only.
+NOTIFY_GROUP_ID = os.environ.get("NOTIFY_GROUP_ID","")
+METHOD_NAMES = {"bkash": "বিকাশ", "nagad": "নগদ", "rocket": "রকেট",
+                "binance": "Binance"}
+TG_HELPER = os.environ.get("SELL_TG_HELPER","/home/hatch/workspace/custom-connectors/custom.telegram/bin/telegram.py")
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "watcher.log")
+Dhaka = timezone(timedelta(hours=6))
+
+def log(msg):
+    line = f"{datetime.now(Dhaka).isoformat()} {msg}"
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+def notify_group(text):
+    sell_token=os.environ.get("SELL_BOT_TOKEN","").strip()
+    if sell_token:
+        try:
+            import requests as _rq
+            r=_rq.post(f"https://api.telegram.org/bot{sell_token}/sendMessage",
+                       json={"chat_id":int(NOTIFY_GROUP_ID),"text":text},timeout=30)
+            return bool(r.json().get("ok"))
+        except Exception as e:
+            log(f"group notify error: {e}"); return False
+    if not os.path.exists(TG_HELPER):
+        return False
+    try:
+        r=subprocess.run(["python3",TG_HELPER,"sendMessage",NOTIFY_GROUP_ID,text],
+                         timeout=30,capture_output=True,text=True)
+        out=r.stdout or ""
+        return ('"message_id"' in out or '"ok": true' in out or '"ok":true' in out)
+    except Exception as e:
+        log(f"group notify error: {e}"); return False
+
+def approved_text(dep, auto):
+    method = METHOD_NAMES.get(dep.get("method"), dep.get("method") or "")
+    return (f"✅ ডেভেলপার স্টোর: ডিপোজিট অনুমোদন হয়ে গেছে!\n"
+            f"💰 পরিমাণ: ৳{dep.get('approvedAmount', dep.get('amount'))} · {method}\n"
+            f"🧾 TrxID: {dep.get('txn')}\n"
+            f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}"
+            + (f" ({dep.get('userPhone')})" if dep.get("userPhone") else "")
+            + ("\n🤖 অটোমেটিক (SMS-এর সাথে মিলে গেছে)" if auto
+               else "\n✋ ম্যানুয়ালি অ্যাপ্রুভ করা হয়েছে"))
+
+def read_sell():
+    try:
+        with open(SELL_DATA, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {"sms_records": [], "deposits": []}  # GitHub: SMS sync local-only
+
+def sync_sms(sell):
+    """Copy sell-bot sms_records into devstore_sms (keyed by TXN upper).
+
+    Records that already existed before this watcher first ran are marked
+    pre-existing and can never auto-credit here (stale-money guard); only
+    SMS arriving after the watermark count. Watermark persists across
+    restarts, so SMS arriving during watcher downtime still match.
+    2026-12-20 fast path: records at/before the watermark are never
+    re-read or re-checked (they can never credit), and existence is a
+    direct doc get instead of listing the whole SMS collection."""
+    state = fs_get_fields("devstore_settings", "watcher",
+                          ["smsWatermark"], fresh=True) or {}
+    watermark = state.get("smsWatermark")
+    first_run = not watermark
+    if first_run:
+        watermark = datetime.now(Dhaka).isoformat()
+    added = 0
+    for r in sell.get("sms_records", []):
+        txn = str(r.get("txn") or "").strip()
+        if not txn:
+            continue
+        stale = bool(r.get("at")) and str(r["at"]) <= watermark
+        if stale and not first_run:
+            continue
+        if fs_get_fields("devstore_sms", txn.upper(),
+                         ["usedByDepositId"], fresh=True):
+            continue
+        fs_put("devstore_sms", txn.upper(), {
+            "txn": txn, "amount": float(r["amount"]) if r.get("amount") is not None else None,
+            "method": r.get("method"), "at": r.get("at"),
+            "usedByDepositId": "pre-existing" if stale else "",
+            "source": "sell-bot-sms-feed"})
+        added += 1
+    if first_run:
+        fs_put("devstore_settings", "watcher", {"smsWatermark": watermark},
+               mask=["smsWatermark"])
+    if added:
+        log(f"synced {added} SMS record(s) (first_run={first_run})")
+    return added
+
+DEP_FIELDS = ["uid", "userName", "userPhone", "method", "amount", "txn",
+              "status", "auto", "suspicious", "autoRejected",
+              "createdAt", "decidedAt", "groupNotified", "approvedAmount"]
+
+def pending_deposits():
+    return fs_query("devstore_deposits", [("status", "pending")],
+                    DEP_FIELDS, limit=200)
+
+def match_deposits(sell, settings=None, pending=None):
+    """Exact amount + new TrxID + method SMS match auto-approves.
+    Returns the deposits still pending after matching (for expiry)."""
+    if settings is None:
+        settings = fs_get_fields("devstore_settings", "main",
+                                 ["autoDeposit", "autoRejectMinutes"],
+                                 fresh=True) or {}
+    if pending is None:
+        pending = pending_deposits()
+    if not settings.get("autoDeposit", True):
+        return pending
+    sell_txns = {str(d.get("txn") or "").strip().upper()
+                 for d in sell.get("deposits", [])
+                 if d.get("status") in ("pending", "approved")}
+    still = []
+    for dep in pending:
+        if dep.get("method") not in ("bkash", "nagad"):
+            still.append(dep)
+            continue
+        txn_up = str(dep.get("txn") or "").strip().upper()
+        sms = fs_get_fields("devstore_sms", txn_up,
+                            ["txn", "amount", "method", "usedByDepositId"],
+                            fresh=True)
+        if not sms:
+            still.append(dep)  # no SMS yet -> stays pending, never credits
+            continue
+        if sms.get("usedByDepositId"):
+            still.append(dep)  # stale/pre-existing or consumed SMS
+            continue
+        amount_ok = (sms.get("amount") is not None
+                     and abs(float(sms["amount"]) - float(dep.get("amount") or 0)) < 0.01)
+        method_ok = (not sms.get("method")) or sms.get("method") == dep.get("method")
+        suspicious_reason = None
+        if not amount_ok:
+            suspicious_reason = f"amount mismatch SMS={sms.get('amount')} user={dep.get('amount')}"
+        elif not method_ok:
+            suspicious_reason = f"method mismatch SMS={sms.get('method')} user={dep.get('method')}"
+        elif txn_up in sell_txns:
+            suspicious_reason = "same TrxID already used in sell bot"
+        elif fs_query("devstore_deposits",
+                      [("txn", dep.get("txn")), ("status", "approved")],
+                      ["status"], limit=1):
+            suspicious_reason = "duplicate TrxID already approved in this app"
+        if suspicious_reason:
+            if not dep.get("suspicious"):
+                fs_put("devstore_deposits", dep["id"],
+                       {"suspicious": True, "suspiciousReason": suspicious_reason},
+                       mask=["suspicious", "suspiciousReason"])
+                dep["suspicious"] = True
+                log(f"deposit {dep['id']} suspicious: {suspicious_reason}")
+                notify_group(f"⚠️ ডেভেলপার স্টোর: সন্দেহজনক ডিপোজিট পেন্ডিংয়ে রাখা হয়েছে\n"
+                             f"💰 পরিমাণ: ৳{dep.get('amount')} · {METHOD_NAMES.get(dep.get('method'), dep.get('method') or '')}\n"
+                             f"🧾 TrxID: {dep.get('txn')}\n"
+                             f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
+                             f"কারণ: {suspicious_reason}\nঅ্যাডমিন প্যানেলে দেখে অ্যাপ্রুভ/রিজেক্ট করুন।")
+            still.append(dep)
+            continue
+        # exact match -> CLAIM first (CAS on updateTime): only the claimer
+        # credits, so a double run/manual approve can never double-credit.
+        now = datetime.now(Dhaka).isoformat()
+        try:
+            fs_put("devstore_deposits", dep["id"],
+                   {"status": "approved", "auto": True, "suspicious": False,
+                    "decidedAt": now, "groupNotified": True},
+                   mask=["status", "auto", "suspicious", "decidedAt", "groupNotified"],
+                   precondition_ut=dep.get("_ut"))
+        except Exception as e:
+            log(f"deposit {dep['id']} claim failed (already decided?): {e}")
+            continue
+        try:
+            nb = change_balance(dep["uid"], float(dep["amount"]), allow_negative=True,
+                                reason="auto-deposit", ref=dep["id"])
+        except Exception as e:
+            log(f"deposit {dep['id']} credit failed, reverting to pending: {e}")
+            try:
+                fs_put("devstore_deposits", dep["id"], {"status": "pending"},
+                       mask=["status"])
+            except Exception:
+                pass
+            still.append(dep)
+            continue
+        fs_put("devstore_sms", txn_up, {"usedByDepositId": dep["id"]},
+               mask=["usedByDepositId"])
+        log(f"deposit {dep['id']} AUTO-APPROVED ৳{dep['amount']} txn={dep['txn']} user={dep['uid']} newbal={nb}")
+        notify_group(approved_text(dep, auto=True))
+    return still
+
+def expire_deposits(settings=None, pending=None):
+    """Admin-set auto-reject time (settings.autoRejectMinutes, default
+    0/OFF = never auto-reject, stays pending for manual decision).
+    Runs AFTER match_deposits in the same cycle, so an exact SMS match
+    always approves first and is never rejected. Only still-pending,
+    unmatched deposits older than the set minutes are rejected; group
+    is notified and buyer sees rejected status in history."""
+    if settings is None:
+        settings = fs_get_fields("devstore_settings", "main",
+                                 ["autoDeposit", "autoRejectMinutes"],
+                                 fresh=True) or {}
+    try:
+        minutes = float(settings.get("autoRejectMinutes") or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    if minutes <= 0:
+        return
+    if not settings.get("autoDeposit", True):
+        return  # auto off = manual confirm only; never auto-reject his queue
+    if pending is None:
+        pending = pending_deposits()
+    now = datetime.now(timezone.utc)
+    for dep in pending:
+        if dep.get("status") != "pending":
+            continue
+        created = dep.get("createdAt")
+        try:
+            created_dt = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            continue
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=timezone.utc)
+        if (now - created_dt).total_seconds() < minutes * 60:
+            continue
+        fs_put("devstore_deposits", dep["id"],
+               {"status": "rejected", "autoRejected": True,
+                "decidedAt": datetime.now(Dhaka).isoformat()},
+               mask=["status", "autoRejected", "decidedAt"])
+        log(f"deposit {dep['id']} AUTO-REJECTED after {minutes} min unmatched "
+            f"txn={dep.get('txn')} user={dep.get('uid')}")
+        notify_group(f"❌ ডেভেলপার স্টোর: ডিপোজিট অটো বাতিল হয়েছে (সময় শেষ)\n"
+                     f"💰 পরিমাণ: ৳{dep.get('amount')} · {METHOD_NAMES.get(dep.get('method'), dep.get('method') or '')}\n"
+                     f"🧾 TrxID: {dep.get('txn')}\n"
+                     f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
+                     f"⏰ {int(minutes)} মিনিটে SMS-এর সাথে মিল পাওয়া যায়নি, তাই বাতিল। "
+                     f"টাকা সত্যিই এসে থাকলে ইউজারকে আবার জমা দিতে বলুন।")
+
+def notify_manual_approvals():
+    """Manual approvals happen in the web admin panel (Firestore only), so
+    the watcher spots newly approved deposits and posts them to the group
+    once (groupNotified flag prevents repeats)."""
+    for dep in fs_query("devstore_deposits", [("status", "approved")],
+                        DEP_FIELDS, limit=500):
+        if dep.get("groupNotified"):
+            continue
+        if notify_group(approved_text(dep, auto=bool(dep.get("auto")))):
+            fs_put("devstore_deposits", dep["id"], {"groupNotified": True},
+                   mask=["groupNotified"])
+            log(f"deposit {dep['id']} approval notified to group")
+
+def notify_hosted_orders():
+    """Hosted/live orders: buyer submitted info/docs in the app; notify the
+    owner's group once (groupNotified flag) so he can host manually and
+    submit the live link from admin. Coding-file orders deliver instantly
+    in-app and need no notification/approve."""
+    for o in fs_query("devstore_orders", [("option", "host")],
+                        ["option","groupNotified","title","price","userName","uid","buyerInfo","buyerDocs"], limit=200):
+        if o.get("groupNotified"):
+            continue
+        lines = ["🚀 ডেভেলপার স্টোর: হোস্টসহ লাইভ অর্ডার এসেছে",
+                 f"📦 প্রোডাক্ট: {o.get('title')}",
+                 f"💰 দাম: ৳{o.get('price')}",
+                 f"👤 ক্রেতা: {o.get('userName') or o.get('uid')}"]
+        for x in (o.get("buyerInfo") or []):
+            lines.append(f"• {x.get('label')}: {x.get('value')}")
+        docs = o.get("buyerDocs") or []
+        if docs:
+            lines.append("📎 ডকুমেন্ট: " + ", ".join(
+                str(d.get("label")) for d in docs) + " (অ্যাডমিন প্যানেলের অর্ডারে দেখুন)")
+        lines.append("হোস্ট করে অ্যাডমিন প্যানেল → 🧾 অর্ডার থেকে ডেলিভারি দিন (ওয়েবসাইট/মিনি অ্যাপে ইউজার+অ্যাডমিন লিংক, টেলিগ্রাম বট/টুলসে শুধু মেসেজ)।")
+        if notify_group("\n".join(lines)):
+            fs_put("devstore_orders", o["id"], {"groupNotified": True},
+                   mask=["groupNotified"])
+            log(f"hosted order {o['id']} notified to group")
+
+# ---------- sell-product stock protection + delivery ----------
+# Stock pieces are stored encrypted (enc1:...) in devstore_sellstock; the key
+# lives only in stock-key.txt here and in the secret admin page. Public
+# Firestore reads therefore reveal only ciphertext + counts. Delivery is
+# claimed/decrypted here and sent to the buyer via @MarketNovaOfficialBot.
+DEVSTORE_TG_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)),"telegram.py")
+
+def stock_key():
+    env=os.environ.get("STOCK_KEY","").strip()
+    if env:
+        try: return base64.b64decode(env)
+        except Exception: pass
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "stock-key.txt"), encoding="utf-8") as fh:
+            return base64.b64decode(fh.read().strip())
+    except Exception:
+        return None
+
+def _xor_stream(key, nonce, data):
+    out = bytearray(len(data)); done = 0; ctr = 0
+    while done < len(data):
+        ks = hashlib.sha256(key + nonce + ctr.to_bytes(4, "big")).digest()
+        for b in ks:
+            if done >= len(data): break
+            out[done] = data[done] ^ b; done += 1
+        ctr += 1
+    return bytes(out)
+
+def decrypt_piece(enc):
+    key = stock_key()
+    if not key or not str(enc).startswith("enc1:"):
+        return str(enc)
+    try:
+        _, nonce_b64, tag, cipher_b64 = str(enc).split(":", 3)
+        nonce = base64.b64decode(nonce_b64); cipher = base64.b64decode(cipher_b64)
+        expect = base64.b64encode(
+            hmac.new(key, nonce + cipher, hashlib.sha256).digest()[:16]).decode()
+        if not hmac.compare_digest(expect, tag):
+            return None
+        return _xor_stream(key, nonce, cipher).decode("utf-8")
+    except Exception:
+        return None
+
+def encrypt_piece(text):
+    key = stock_key()
+    nonce = os.urandom(12)
+    cipher = _xor_stream(key, nonce, str(text).encode("utf-8"))
+    tag = base64.b64encode(
+        hmac.new(key, nonce + cipher, hashlib.sha256).digest()[:16]).decode()
+    return "enc1:%s:%s:%s" % (base64.b64encode(nonce).decode(), tag,
+                              base64.b64encode(cipher).decode())
+
+def make_xlsx(rows):
+    def col(i):
+        s = ""; i += 1
+        while i:
+            i, m = divmod(i - 1, 26); s = chr(65 + m) + s
+        return s
+    sheet_rows = "".join(
+        '<row r="%d">%s</row>' % (ri + 1, "".join(
+            '<c r="%s%d" t="inlineStr"><is><t>%s</t></is></c>'
+            % (col(ci), ri + 1, xml_escape(str(c)))
+            for ci, c in enumerate(r)))
+        for ri, r in enumerate(rows))
+    files = {
+        "[Content_Types].xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+        "_rels/.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Accounts" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        "xl/worksheets/sheet1.xml": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>%s</sheetData></worksheet>' % sheet_rows,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+APP_URL = "https://aigemonimanik-beep.github.io/marketnova-store/"
+BUYER_DM_SINCE = "2026-12-19T05:37:42+00:00"  # only new orders get buyer DMs, no spam to old buyers
+STORE_NOTE = "\n\n📩 প্রোডাক্ট লিংকের ভিতরে আছে।\nনিচের বাটনে টিপ দিন।"
+
+def store_markup():
+    return {"inline_keyboard": [[
+        {"text": "🛒 স্টোর খুলুন", "web_app": {"url": APP_URL}, "style": "success"},
+        {"text": "🧾 হিস্ট্রিতে দেখুন", "web_app": {"url": APP_URL + "?page=history"}, "style": "primary"},
+    ]]}
+
+_TG_TLS = threading.local()
+_TG_SURROGATE = [None]
+def _tg_surrogate():
+    if _TG_SURROGATE[0] is None:
+        env=os.environ.get("BOT_TOKEN","").strip()
+        if env:
+            _TG_SURROGATE[0]=env
+        else:
+            sys.path.insert(0,"/opt/muse/skills/custom-connector-setup/bin")
+            from dynamic_credentials import dynamic_credential_entry
+            _TG_SURROGATE[0]=dynamic_credential_entry("custom.telegram-devstore")["surrogate"]
+    return _TG_SURROGATE[0]
+def _tg_session():
+    import requests as _rq
+    sess = getattr(_TG_TLS, "sess", None)
+    if sess is None:
+        sess = _rq.Session(); _TG_TLS.sess = sess
+    return sess
+def _tg_api(method, payload):
+    # Keep-alive session: fresh TLS per send cost ~0.5-1s (2026-12-20).
+    try:
+        r = _tg_session().post(
+            f"https://api.telegram.org/bot{_tg_surrogate()}/{method}",
+            json=payload, timeout=(5, 30), allow_redirects=False)
+        return r.json()
+    except Exception:
+        try: _TG_TLS.sess.close()
+        except Exception: pass
+        _TG_TLS.sess = None
+        raise
+
+def send_buyer_text(tg_id, text, parse_mode=None, markup=True):
+    try:
+        payload = {"chat_id": int(tg_id), "text": text}
+        if markup:
+            payload["reply_markup"] = store_markup()
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        result = _tg_api("sendMessage", payload)
+        return bool(result.get("ok"))
+    except Exception as e:
+        log(f"buyer DM failed: {e}")
+        return False
+
+def send_buyer_document(tg_id, filename, content, caption, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
+    try:
+        surrogate = _tg_surrogate()
+        boundary = "----devstore" + uuid.uuid4().hex
+        parts = []
+        for name, value in (("chat_id", str(tg_id)), ("caption", caption), ("reply_markup", json.dumps(store_markup()))):
+            parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                          % (boundary, name, value)).encode("utf-8"))
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
+                      "Content-Type: %s\r\n\r\n"
+                      % (boundary, filename, mime)).encode("utf-8"))
+        parts.append(content)
+        parts.append(("\r\n--%s--\r\n" % boundary).encode("utf-8"))
+        r = _tg_session().post(
+            f"https://api.telegram.org/bot{surrogate}/sendDocument",
+            data=b"".join(parts),
+            headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+            timeout=(5, 60), allow_redirects=False)
+        return bool(r.json().get("ok"))
+    except Exception as e:
+        log(f"buyer document failed: {e}")
+        return False
+
+def order_explain(order, how):
+    return "📩 প্রোডাক্ট লিংকের ভিতরে আছে।"
+
+def _mark_async(col, doc_id, fields):
+    """Mark sent flags AFTER the buyer already has the product: the
+    DB write (~0.6s) must not delay delivery. Immediate thread, so a
+    duplicate resend would need a crash inside that sub-second window."""
+    def _run():
+        try:
+            if fs_get(col, doc_id, fresh=True) is not None:
+                fs_put(col, doc_id, fields, mask=list(fields))
+        except Exception as e: log(f"mark {col}/{doc_id} failed: {e}")
+    threading.Thread(target=_run, daemon=True).start()
+
+def deliver_sell_order(order, items):
+    """items: plaintext rows (tab-joined cells). Send to buyer bot inbox."""
+    qty = int(order.get("qty") or len(items))
+    title = order.get("title") or "অ্যাকাউন্ট"
+    tg_id = order.get("tgId")
+    if not tg_id:
+        user = fs_get("devstore_users", order.get("uid") or "") or {}
+        tg_id = user.get("tgId")
+    if not tg_id:
+        # Guest without Telegram: plaintext in history is the only route.
+        fs_put("devstore_orders", order["id"],
+               {"deliveryText": "\n".join(items), "botSent": True},
+               mask=["deliveryText", "botSent"])
+        return True
+    if order.get("deliveryFmt") == "sheet":
+        rows = [str(x).split("\t") for x in items]
+        caption = ("✅ ডেলিভারি হয়েছে\n"
+                   + order_explain(order, "শিট ফাইল খুললেই সব দেখতে পারবেন।")
+                   + STORE_NOTE)[:1000]
+        ok = send_buyer_document(tg_id, "order-accounts.xlsx",
+                                 make_xlsx(rows), caption)
+    else:
+        import html as _html
+        lines = "\n".join("%d. <code>%s</code>" % (i + 1, _html.escape(str(x).replace("\t", " | ")))
+                           for i, x in enumerate(items))
+        ok = send_buyer_text(tg_id,
+            "✅ ডেলিভারি হয়েছে\n"
+            + order_explain(order, "লাইনে এক টিপ দিলেই কপি হবে।")
+            + "\n\n👇 এক টিপে কপি করুন:\n" + lines + STORE_NOTE,
+            parse_mode="HTML")
+    if ok:
+        _mark_async("devstore_orders", order["id"],
+                    {"botSent": True, "resendRequested": False})
+    return ok
+
+def claim_stock_pieces(product_id, qty):
+    taken = []
+    for _ in range(6):
+        if len(taken) >= qty:
+            break
+        chunks = [c for c in fs_list("devstore_sellstock")
+                  if c.get("productId") == product_id and c.get("pieces")]
+        chunks.sort(key=lambda c: str(c.get("createdAt") or ""))
+        progressed = False
+        for ch in chunks:
+            if len(taken) >= qty:
+                break
+            pieces = list(ch.get("pieces") or [])
+            take = pieces[:qty - len(taken)]
+            rest = pieces[len(take):]
+            try:
+                if rest:
+                    fs_put("devstore_sellstock", ch["id"], {"pieces": rest},
+                           mask=["pieces"], precondition_ut=ch["_ut"])
+                else:
+                    fs_delete("devstore_sellstock", ch["id"])
+                taken.extend(take); progressed = True
+            except Exception:
+                progressed = True  # conflict: re-read and retry
+                break
+        if not progressed:
+            break
+    if taken:
+        prod = fs_get("devstore_sellproducts", product_id)
+        if prod:
+            fs_put("devstore_sellproducts", product_id,
+                   {"stockCount": max(0, int(prod.get("stockCount") or 0) - len(taken))},
+                   mask=["stockCount"])
+    return taken
+
+def process_sell_orders(orders=None):
+    if orders is None:
+        orders = fs_query("devstore_orders", [("kind", "sell")],
+                        ["kind","option","status","qty","productId","uid","price","title","userName","tgId","createdAt","botSent","deliveryFileId","deliveryItemsEnc","groupNotified","resendRequested"], limit=500)
+    for o in orders:
+        if o.get("kind") != "sell":
+            continue
+        # Auto (sheet-stock) order: claim encrypted pieces, deliver.
+        if o.get("option") == "instant" and o.get("status") == "pending-delivery":
+            qty = int(o.get("qty") or 1)
+            enc_items = claim_stock_pieces(o.get("productId"), qty)
+            if len(enc_items) < qty:
+                # Stock ran out mid-buy: put back what was claimed, refund.
+                if enc_items:
+                    fs_put("devstore_sellstock", "stk_" + uuid.uuid4().hex[:12],
+                           {"productId": o.get("productId"), "pieces": enc_items,
+                            "createdAt": datetime.now(Dhaka).isoformat()})
+                    prod = fs_get("devstore_sellproducts", o.get("productId"))
+                    if prod:
+                        fs_put("devstore_sellproducts", o["productId"],
+                               {"stockCount": int(prod.get("stockCount") or 0) + len(enc_items)},
+                               mask=["stockCount"])
+                change_balance(o["uid"], float(o.get("price") or 0), True, reason="refund", ref=o["id"])
+                fs_put("devstore_orders", o["id"],
+                       {"status": "rejected",
+                        "deliveryMsg": "স্টক শেষ হয়ে গেছে, টাকা ব্যালেন্সে ফিরত দেওয়া হয়েছে।"},
+                       mask=["status", "deliveryMsg"])
+                log(f"sell order {o['id']} refunded: stock short")
+                continue
+            items = [decrypt_piece(x) for x in enc_items]
+            if any(x is None for x in items):
+                log(f"sell order {o['id']} decrypt failed, leaving pending")
+                continue
+            fs_put("devstore_orders", o["id"],
+                   {"status": "delivered", "deliveryItemsEnc": enc_items,
+                    "deliveredAt": datetime.now(Dhaka).isoformat()},
+                   mask=["status", "deliveryItemsEnc", "deliveredAt"])
+            o = dict(o, status="delivered", deliveryItemsEnc=enc_items)
+            deliver_sell_order(o, items)
+            log(f"sell order {o['id']} auto-delivered qty={qty}")
+        # Manual delivery as owner-uploaded Google Sheet file.
+        elif o.get("status") == "delivered" and o.get("deliveryFileId") \
+                and (not o.get("botSent") or o.get("resendRequested")):
+            tg_id = _buyer_tg(o)
+            if not tg_id:
+                fs_put("devstore_orders", o["id"], {"botSent": True}, mask=["botSent"])
+                continue
+            f = fs_get("devstore_files", o["deliveryFileId"]) or {}
+            try:
+                if f.get("data"):
+                    content = base64.b64decode(f["data"])
+                elif f.get("chunked") and f.get("chunks"):
+                    parts = [fs_get("devstore_files", "%s__c%d" % (o["deliveryFileId"], i)) or {}
+                             for i in range(int(f["chunks"]))]
+                    content = base64.b64decode("".join(x.get("part") or "" for x in parts))
+                else:
+                    content = b""
+            except Exception:
+                content = b""
+            if content and send_buyer_document(
+                    tg_id, f.get("fileName") or "order-accounts.xlsx", content,
+                    ("✅ ডেলিভারি হয়েছে\n"
+                     + order_explain(o, "শিট ফাইল খুললেই সব দেখতে পারবেন।")
+                     + STORE_NOTE)[:1000],
+                    mime=f.get("mime") or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
+                _mark_async("devstore_orders", o["id"],
+                            {"botSent": True, "resendRequested": False})
+                log(f"manual sheet-file order {o['id']} sent to buyer inbox")
+        # Manual/manual-sell delivered by admin, or resend requested.
+        elif o.get("status") == "delivered" and o.get("deliveryItemsEnc") \
+                and (not o.get("botSent") or o.get("resendRequested")):
+            items = [decrypt_piece(x) for x in o["deliveryItemsEnc"]]
+            if any(x is None for x in items):
+                log(f"sell order {o['id']} decrypt failed on send")
+                continue
+            if deliver_sell_order(o, items):
+                log(f"sell order {o['id']} sent to buyer inbox")
+        # Notify owner group once for manual pending orders.
+        if o.get("option") == "manual" and o.get("status") == "pending-delivery" \
+                and not o.get("groupNotified"):
+            text = ("🤝 ম্যানুয়াল অর্ডার: "
+                    f"{o.get('title')} — {o.get('qty')} পিস — ৳{o.get('price')}\n"
+                    f"👤 {o.get('userName') or ''} 🆔 {o.get('tgId') or o.get('uid')} • "
+                    f"🗓 {str(o.get('createdAt') or '')[:16].replace('T', ' ')}\n"
+                    "অ্যাডমিন → 🧾 অর্ডার ও হিস্ট্রি → ছোট কার্ডে টিপ দিয়ে টেক্সট/শিট ফাইল পাঠান।")
+            if notify_group(text):
+                fs_put("devstore_orders", o["id"], {"groupNotified": True},
+                       mask=["groupNotified"])
+
+
+def _parse_ts(v):
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def _recent(v):
+    t, since = _parse_ts(v), _parse_ts(BUYER_DM_SINCE)
+    return bool(t and since and t >= since)
+
+def _buyer_tg(o):
+    if o.get("tgId"):
+        return o["tgId"]
+    user = fs_get("devstore_users", o.get("uid") or "") or {}
+    return user.get("tgId") or ""
+
+def process_buyer_notifications(orders=None):
+    """After order, product/news goes to buyer's bot inbox for ALL types.
+    Guest without Telegram ID: delivery stays in history only."""
+    if orders is None:
+        orders = fs_query("devstore_orders", [], None, limit=500)
+    for o in orders:
+        tg_id = _buyer_tg(o)
+        if not tg_id:
+            continue
+        title = o.get("title") or "প্রোডাক্ট"
+        kind, option, status = o.get("kind"), o.get("option"), o.get("status")
+        # Coding file: send the actual file to buyer inbox.
+        if kind != "sell" and option == "file" and status in ("delivered", "done") \
+                and not o.get("buyerDmSent") and _recent(o.get("createdAt")):
+            ok = False
+            f = fs_get("devstore_files", o.get("productId") or "") or {}
+            try:
+                if f.get("data"):
+                    content = base64.b64decode(f["data"])
+                elif f.get("chunked") and f.get("chunks"):
+                    parts = [fs_get("devstore_files", "%s__c%d" % (o["productId"], i)) or {}
+                             for i in range(int(f["chunks"]))]
+                    content = base64.b64decode("".join(p.get("part") or "" for p in parts))
+                else:
+                    content = b""
+                if content:
+                    ok = send_buyer_document(
+                        tg_id, f.get("fileName") or "product-file", content,
+                        "✅ ডেলিভারি হয়েছে\n💻 %s" % title + STORE_NOTE,
+                        mime=f.get("mime") or "application/octet-stream")
+            except Exception as e:
+                log(f"buyer file DM failed {o['id']}: {e}")
+            if not ok:
+                ok = send_buyer_text(tg_id,
+                    "✅ ডেলিভারি হয়েছে\n💻 %s" % title + STORE_NOTE)
+            if ok:
+                _mark_async("devstore_orders", o["id"], {"buyerDmSent": True})
+                log(f"buyer file DM sent {o['id']}")
+        # Hosted / manual request received.
+        if status in ("pending-live", "pending-delivery") and option in ("host", "manual") \
+                and not o.get("buyerDmReceived") and _recent(o.get("createdAt")):
+            what = "🚀 হোস্টসহ লাইভ রিকোয়েস্ট" if option == "host" else "🤝 ম্যানুয়াল অর্ডার"
+            if send_buyer_text(tg_id,
+                    "Loading....\nঅপেক্ষা করুন\nবটের ইনবক্সে চলে যাবে",
+                    markup=False):
+                _mark_async("devstore_orders", o["id"], {"buyerDmReceived": True})
+                log(f"buyer received DM sent {o['id']}")
+        # Hosted delivery done: message + links to buyer inbox.
+        if option == "host" and status == "done" and not o.get("buyerDmDelivered") \
+                and _recent(o.get("deliveredAt") or o.get("createdAt")):
+            lines = ["✅ ডেলিভারি হয়েছে", "📦 %s" % title]
+            if o.get("deliveryMsg"):
+                lines.append("\n✉️ %s" % o["deliveryMsg"])
+            if o.get("userLink") or o.get("liveLink"):
+                lines.append("\n👥 ইউজার লিংক:\n%s"
+                             % (o.get("userLink") or o.get("liveLink")))
+            if o.get("adminLink"):
+                lines.append("\n🔐 অ্যাডমিন লিংক:\n%s"
+                             % o["adminLink"])
+            if send_buyer_text(tg_id, "\n".join(lines) + STORE_NOTE):
+                _mark_async("devstore_orders", o["id"], {"buyerDmDelivered": True})
+                log(f"buyer hosted-delivery DM sent {o['id']}")
+        # Rejected/refunded (hosted/manual): tell buyer, money back.
+        if status == "rejected" and option in ("host", "manual") \
+                and not o.get("buyerDmRejected") and _recent(o.get("createdAt")):
+            if send_buyer_text(tg_id,
+                    "❌ অর্ডার বাতিল হয়েছে\n📦 %s\n%s\n"
+                    "টাকা ব্যালেন্সে ফেরত দেওয়া হয়েছে।"
+                    % (title, o.get("deliveryMsg") or "") + STORE_NOTE):
+                _mark_async("devstore_orders", o["id"], {"buyerDmRejected": True})
+                log(f"buyer rejected DM sent {o['id']}")
+
+
+_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "watcher_state.json")
+def _state():
+    try:
+        with open(_STATE_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+def _save_state(st):
+    try:
+        with open(_STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+
+def _due(key, interval, initial=None):
+    """True (and stamps now) if `interval` seconds passed since last run,
+    across restarts. `initial` seeds a missing stamp."""
+    st = _state()
+    last = st.get(key)
+    if last is None:
+        last = initial if initial is not None else 0
+        st[key] = last
+    if time.time() - float(last) < interval:
+        return False
+    st[key] = time.time()
+    try:
+        with open(_STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except Exception:
+        pass
+    return True
+def _latest_backup_mtime():
+    import glob as _g
+    files = _g.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "backups", "backup-2*.json"))
+    return max((os.path.getmtime(f) for f in files), default=0)
+
+def heartbeat():
+    # Stamp ONLY after a successful write: _due() stamps before the write,
+    # so one timeout used to suppress retries for 10 minutes and the admin
+    # panel showed the system "বন্ধ আছে" while the watcher was alive.
+    last = float(_state().get("last_beat") or 0)
+    if time.time() - last < 120:  # every 2m
+        return
+    fs_put("devstore_settings", "watcher",
+           {"lastBeat": datetime.now(Dhaka).isoformat()}, mask=["lastBeat"])
+    st = _state(); st["last_beat"] = time.time(); _save_state(st)
+
+BACKUP_COLLECTIONS = (
+    "devstore_settings", "devstore_categories", "devstore_products",
+    "devstore_payments", "devstore_users", "devstore_deposits",
+    "devstore_orders", "devstore_sms", "devstore_messages",
+    "devstore_voice", "devstore_sellcats", "devstore_sellproducts",
+    "devstore_sellstock", "devstore_ledger", "devstore_files",
+    "devstore_msgfiles")
+
+def _backup_interval():
+    """Hourly while small; slower as records grow so backups alone can
+    never eat the free Firebase daily read quota at lakhs of users."""
+    docs = _state().get("backup_docs") or 0
+    if docs < 15000:
+        return 21600
+    if docs < 15000:
+        return 21600
+    return 86400
+
+def _send_backup_to_channel(zip_path, caption):
+    try:
+        r = subprocess.run(["python3", TG_HELPER, "sendDocument",
+                            NOTIFY_GROUP_ID, zip_path, caption],
+                           timeout=180, capture_output=True, text=True)
+        ok = '"message_id"' in (r.stdout or "")
+        if not ok:
+            log(f"channel backup FAILED rc={r.returncode} "
+                f"out={(r.stdout or '')[:200]} err={(r.stderr or '')[:200]}")
+        return ok
+    except Exception as e:
+        log(f"channel backup error: {e}")
+        return False
+
+def backup(force=False, channel=False):
+    """FULL backup of EVERYTHING (users/balances/deposits/orders/history/
+    products/stock/settings/payments/messages/ledger/coding files/
+    screenshots) to 4 places: local JSON, chunked Firebase snapshot,
+    daily zip in the owner's private Telegram channel, and a status doc
+    the admin panel shows. Anti-wipe guard: a shrunk read never replaces
+    the last good backup."""
+    if not force and not _due("last_backup", _backup_interval(),
+                              initial=_latest_backup_mtime()):
+        return False
+    try:
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backups")
+        os.makedirs(base, exist_ok=True)
+        data = {}
+        for col in BACKUP_COLLECTIONS:
+            data[col] = [{k: v for k, v in d.items() if k != "_ut"}
+                         for d in fs_list(col)]
+        stamp = datetime.now(Dhaka).strftime("%Y%m%d%H")
+        import glob as _glob
+        prev_counts = None
+        for _pf in sorted(_glob.glob(os.path.join(base, "backup-2*.json"))):
+            try:
+                _pd = json.load(open(_pf, encoding="utf-8"))
+                prev_counts = {c: len(v) for c, v in _pd.items()
+                               if isinstance(v, list)}
+            except Exception:
+                pass
+        new_counts = {c: len(v) for c, v in data.items()}
+        total_balance = sum(float(u.get("balance") or 0)
+                            for u in data["devstore_users"])
+        wiped = False
+        if prev_counts:
+            if (prev_counts.get("devstore_users", 0) > 0
+                    and new_counts.get("devstore_users", 0) == 0):
+                wiped = True
+            _pt = sum(prev_counts.values()); _nt = sum(new_counts.values())
+            if _pt >= 20 and _nt < _pt * 0.5:
+                wiped = True
+        if wiped:
+            with open(os.path.join(base, f"backup-suspicious-{stamp}.json"),
+                      "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            log(f"BACKUP GUARD: suspicious shrink prev={prev_counts} "
+                f"new={new_counts}; kept previous good backup, "
+                "Firebase snapshot NOT overwritten")
+            notify_group("⚠️ ডেভেলপার স্টোর ব্যাকআপ সতর্কতা: হিসাব হঠাৎ কম "
+                         "দেখাচ্ছে, আগের ভালো ব্যাকআপটাই রাখা হয়েছে। "
+                         "কিছু মুছবেন না, আমাকে জানান।")
+            return False
+        payload = json.dumps(data, ensure_ascii=False)
+        sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        path = os.path.join(base, f"backup-{stamp}.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        # verify the written file re-reads with the same counts + checksum
+        check = json.load(open(path, encoding="utf-8"))
+        assert {c: len(v) for c, v in check.items()} == new_counts
+        assert hashlib.sha256(open(path, "rb").read()).hexdigest() == sha
+        log(f"backup written backup-{stamp}.json counts={new_counts} "
+            f"totalBalance={total_balance} sha={sha[:12]}")
+        st = _state(); st["backup_docs"] = sum(new_counts.values())
+        _save_state(st)
+        # retention: routine backups 30 days; first backup of each day 90
+        for _pf in _glob.glob(os.path.join(base, "backup-2*.json")):
+            try:
+                age = time.time() - os.path.getmtime(_pf)
+                first_of_day = os.path.basename(_pf)[-7:-5] in ("00", "01")
+                if age > (90 if first_of_day else 30) * 86400:
+                    os.remove(_pf)
+            except Exception:
+                pass
+        # daily code copy (app + watcher + bot) beside the data
+        code_dir = os.path.join(base, "code-" + datetime.now(Dhaka).strftime("%Y%m%d"))
+        if not os.path.isdir(code_dir):
+            os.makedirs(code_dir, exist_ok=True)
+            here = os.path.dirname(os.path.abspath(__file__))
+            for f in ("public/index.html", "sms_watcher.py", "devstore_bot.py",
+                      "fsutil.py", "deploy.sh", "restore_backup.py"):
+                src = os.path.join(here, f)
+                if os.path.exists(src):
+                    with open(src, "rb") as a, open(
+                            os.path.join(code_dir, os.path.basename(f)), "wb") as b:
+                        b.write(a.read())
+        # chunked Firebase snapshot: works at any size, one meta doc +
+        # __cN part docs; a bad snapshot never overwrites the previous one
+        try:
+            snap_id = "backup-" + datetime.now(Dhaka).strftime("%Y%m%d-%H")
+            CH = 700000
+            parts = [payload[i:i + CH] for i in range(0, len(payload), CH)] or [""]
+            for i, part in enumerate(parts):
+                fs_put("devstore_backups", f"{snap_id}__c{i}", {"part": part})
+            fs_put("devstore_backups", snap_id, {
+                "createdAt": datetime.now(Dhaka).isoformat(),
+                "counts": new_counts, "totalBalance": total_balance,
+                "sha256": sha, "chunks": len(parts),
+                "bytes": len(payload.encode("utf-8"))})
+            log(f"firebase backup snapshot written {snap_id} "
+                f"chunks={len(parts)} counts={new_counts}")
+        except Exception:
+            log("firebase backup error:\n" + traceback.format_exc())
+        # daily (or on-demand) zip to the owner's private channel: a copy
+        # that survives even if this machine and Firebase both die
+        if channel or _due("last_channel_backup", 86400, initial=0):
+            try:
+                zip_path = os.path.join(base, f"devstore-backup-{stamp}.zip")
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+                    z.write(path, os.path.basename(path))
+                    if os.path.isdir(code_dir):
+                        for f in sorted(os.listdir(code_dir)):
+                            z.write(os.path.join(code_dir, f), "code/" + f)
+                caption = ("🛡️ ডেভেলপার স্টোর পূর্ণ ব্যাকআপ\n"
+                           f"👥 ইউজার: {new_counts.get('devstore_users', 0)} জন\n"
+                           f"💰 মোট ব্যালেন্স: ৳{total_balance:,.0f}\n"
+                           f"🧾 অর্ডার: {new_counts.get('devstore_orders', 0)} · "
+                           f"💳 ডিপোজিট: {new_counts.get('devstore_deposits', 0)}\n"
+                           f"📦 প্রোডাক্ট: {new_counts.get('devstore_products', 0) + new_counts.get('devstore_sellproducts', 0)}")
+                if _send_backup_to_channel(zip_path, caption):
+                    log("channel backup sent")
+            except Exception:
+                log("channel backup error:\n" + traceback.format_exc())
+        # status the admin panel shows
+        try:
+            fs_put("devstore_settings", "backupStatus", {
+                "lastAt": datetime.now(Dhaka).isoformat(),
+                "counts": new_counts, "totalBalance": total_balance,
+                "sha256": sha[:16],
+                "intervalHours": _backup_interval() // 3600})
+        except Exception:
+            log("backup status error:\n" + traceback.format_exc())
+        return True
+    except Exception:
+        log("backup error:\n" + traceback.format_exc())
+        return False
+
+def publish_catalog():
+    """One snapshot doc (chunked) holding settings+cats+products+payments+
+    sell cats/products, so a user opening the app reads ~2 docs instead
+    of ~25. That is what lets many more users run on the free quota.
+    Admin saves also publish from the panel; this catches stock changes
+    from purchases. Buy flow still re-reads the live product doc."""
+    if not _due("last_catalog_publish", 3600, initial=0):
+        return
+    try:
+        def clean(docs):
+            return [{k: v for k, v in d.items() if k != "_ut"} for d in docs]
+        main = fs_get("devstore_settings", "main") or {}
+        main.pop("_ut", None)
+        cat = {"settings": main,
+               "cats": clean(fs_list("devstore_categories")),
+               "products": clean(fs_list("devstore_products")),
+               "payments": clean(fs_list("devstore_payments")),
+               "sellCats": clean(fs_list("devstore_sellcats")),
+               "sellProducts": clean(fs_list("devstore_sellproducts"))}
+        payload = json.dumps(cat, ensure_ascii=False)
+        CH = 700000
+        parts = [payload[i:i + CH] for i in range(0, len(payload), CH)] or [""]
+        for i, part in enumerate(parts):
+            fs_put("devstore_settings", f"catalog__c{i}", {"part": part})
+        fs_put("devstore_settings", "catalog", {
+            "updatedAt": datetime.now(Dhaka).isoformat(),
+            "chunks": len(parts), "bytes": len(payload.encode("utf-8"))})
+    except Exception:
+        log("publish catalog error:\n" + traceback.format_exc())
+
+def check_backup_request():
+    """Admin panel 'এখনই ব্যাকআপ নিন' button: watcher runs a full backup
+    (with channel copy) within one full cycle, then clears the request."""
+    try:
+        req = fs_get_fields("devstore_settings", "backupRequest",
+                            ["requestedAt"], fresh=True) or {}
+        at = req.get("requestedAt")
+        if not at:
+            return
+        last = _state().get("last_backup_request_done") or ""
+        if at <= last:
+            return
+        log(f"manual backup requested at {at}")
+        if backup(force=True, channel=_due("last_channel_backup", 3600, initial=0)):
+            st = _state(); st["last_backup_request_done"] = at
+            _save_state(st)
+    except Exception:
+        log("backup request check error:\n" + traceback.format_exc())
+
+def ensure_voice_intro():
+    """Admin বদলালে অ্যাপের নাম, নতুন নামের intro অডিও বানিয়ে Firebase-এ রাখে।
+    অ্যাপ ভয়েসের শুরুতে এই intro বাজায়, তাই ভয়েসে সবসময় বর্তমান নামই শোনা যায়।"""
+    if not _due("last_voice_check", 1800, initial=time.time()):
+        return
+    try:
+        st = fs_get_fields("devstore_settings", "main", ["appName"],
+                           fresh=True) or {}
+        name = (st.get("appName") or "ডেভেলপার স্টোর").strip()
+        cur = fs_get_fields("devstore_voice", "intro",
+                            ["generatedFor", "updatedAt"], fresh=True) or {}
+        if cur.get("generatedFor") == name:
+            return
+        out = "/tmp/devstore-intro-voice.mp3"
+        r = subprocess.run(["/opt/hatch/bin/tts", "speak", "--language", "bn",
+                            "--output", out, "--text-stdin"],
+                           input=name + "।", capture_output=True, text=True, timeout=120)
+        if r.returncode != 0 or not os.path.exists(out):
+            log(f"voice intro tts failed rc={r.returncode} {(r.stderr or '')[:200]}")
+            return
+        with open(out, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        fs_put("devstore_voice", "intro",
+               {"generatedFor": name, "data": b64,
+                "updatedAt": datetime.now(Dhaka).isoformat()})
+        log(f"voice intro generated for app name: {name}")
+    except Exception:
+        log("voice intro error:\n" + traceback.format_exc())
+
+def deposit_cycle():
+    """The money path, run every ~15s: sync SMS, approve exact matches,
+    then auto-reject expired unmatched. Nothing heavy may block this."""
+    started = time.time()
+    sell = read_sell()
+    global _dep_settings_cache
+    try:
+        _dep_settings_cache
+    except NameError:
+        _dep_settings_cache = (0, {})
+    if time.time() - _dep_settings_cache[0] > 60:
+        _dep_settings_cache = (time.time(), fs_get_fields(
+            "devstore_settings", "main",
+            ["autoDeposit", "autoRejectMinutes"], fresh=True) or {})
+    settings = _dep_settings_cache[1]
+    try:
+        sync_sms(sell)
+    except Exception:
+        log("step sync_sms error:\n" + traceback.format_exc())
+    try:
+        pending = pending_deposits()
+    except Exception:
+        log("step pending_deposits error:\n" + traceback.format_exc())
+        return 0
+    if pending:
+        try:
+            still = match_deposits(sell, settings=settings, pending=pending)
+        except Exception:
+            log("step match_deposits error:\n" + traceback.format_exc())
+            still = pending
+        try:
+            expire_deposits(settings=settings, pending=still)
+        except Exception:
+            log("step expire_deposits error:\n" + traceback.format_exc())
+        log(f"deposit check: {len(pending)} pending, "
+            f"{time.time() - started:.1f}s")
+    return len(pending)
+
+_delivery_lock = threading.Lock()
+def _locked_delivery(fn):
+    if _delivery_lock.acquire(blocking=False):
+        try: fn()
+        finally: _delivery_lock.release()
+def fast_delivery_loop():
+    """Product delivery to buyer inbox as fast as the network allows.
+    Each Supabase call is ~0.3s through the proxy, so the critical path
+    is kept to: tiny poll -> ONE fetch of only changed orders -> send.
+    Sent-flag writes happen async after the send. First run processes
+    anything already waiting; full_cycle re-scans all every 5 min."""
+    watermark = "1970-01-01T00:00:00+00:00"
+    first = True
+    while True:
+        started = time.time()
+        try:
+            rows = fs_recent_full("devstore_orders", watermark, limit=100)
+            if rows or first:
+                if rows:
+                    # Advance before processing so a confirm landing
+                    # mid-run is picked up next poll, never missed.
+                    watermark = max(r["_ut"] for r in rows)
+                if _delivery_lock.acquire(blocking=False):
+                    try:
+                        if first:
+                            process_sell_orders()
+                            process_buyer_notifications()
+                            first = False
+                        else:
+                            orders = rows  # data came with the poll
+                            process_sell_orders(orders)
+                            process_buyer_notifications(orders)
+                    finally:
+                        _delivery_lock.release()
+        except Exception:
+            log("fast delivery error: " + str(sys.exc_info()[1])[:200])
+            time.sleep(10)
+        # Poll call itself takes ~0.3s; short pause keeps detection
+        # delay low without hammering Supabase (tiny id-only response).
+        time.sleep(max(0.02, 0.35 - (time.time() - started)))
+
+
+# ---------- instant notifications (2026-12-20) ----------
+# New product/stock -> ALL users bot inbox. Upload/order/deposit/approve
+# -> ONLY admin bot inbox. Via devstore_messages queue,
+# bot queue_worker sends within ~0.25s poll.
+def queue_bot_msg(text, kind="direct", target=ADMIN_TG_ID):
+    mid = "msg_" + uuid.uuid4().hex[:14]
+    fs_put("devstore_messages", mid, {
+        "kind": kind, "type": "text", "text": text, "caption": text,
+        "targetUid": "", "targetTgId": str(target) if kind == "direct" else "",
+        "targetName": "", "mediaChunks": 0, "mediaMime": "", "mediaName": "",
+        "status": "pending", "total": 0, "sent": 0, "failed": 0, "error": "",
+        "createdAt": datetime.now(timezone.utc).isoformat()})
+    return mid
+
+def _notify_init_state():
+    st = _state()
+    if "notify_wm" not in st:
+        now = datetime.now(timezone.utc).isoformat()
+        st["notify_wm"] = {c: now for c in
+            ("devstore_orders", "devstore_deposits",
+             "devstore_products", "devstore_sellproducts")}
+        st["notify_order_status"] = {}
+        st["notify_dep_status"] = {}
+        # snapshot existing products/stock silently (no flood for old items)
+        snap = {}
+        for col in ("devstore_products", "devstore_sellproducts"):
+            for x in fs_list_fields(col, ["title", "stockCount", "manualStock"]):
+                snap[x["id"]] = [x.get("title") or "",
+                                 int(x.get("stockCount") or 0) + int(x.get("manualStock") or 0)]
+        st["notify_prod_snap"] = snap
+        _save_state(st)
+        log("notify system initialized (watermark now, old items silent)")
+    return st
+
+def notify_events():
+    st = _notify_init_state()
+    wm = st["notify_wm"]; changed = False
+    # orders: new -> admin; status -> delivered/done/rejected -> admin
+    rows = fs_recent_full("devstore_orders", wm["devstore_orders"], limit=100)
+    for o in rows:
+        if str(o["id"]).startswith("test"):
+            continue
+        prev = st["notify_order_status"].get(o["id"])
+        cur = o.get("status") or ""
+        if prev is None:
+            queue_bot_msg(f"🛒 নতুন অর্ডার এসেছে!\n📦 {o.get('title') or ''}"
+                          f" ×{o.get('qty') or 1} — ৳{o.get('price')}\n"
+                          f"👤 {o.get('userName') or ''} 🆔 {o.get('tgId') or o.get('uid') or ''}\n"
+                          f"📌 অবস্থা: {cur}")
+            log(f"admin notified new order {o['id']}")
+        elif cur != prev and cur in ("delivered", "done", "rejected"):
+            queue_bot_msg(f"✅ অর্ডার {cur} হয়েছে\n📦 {o.get('title') or ''} — ৳{o.get('price')}\n"
+                          f"👤 {o.get('userName') or ''} 🆔 {o.get('tgId') or o.get('uid') or ''}")
+            log(f"admin notified order {cur} {o['id']}")
+        st["notify_order_status"][o["id"]] = cur; changed = True
+    if rows:
+        wm["devstore_orders"] = max(r["_ut"] for r in rows); changed = True
+    # deposits: new request -> admin; approved/rejected -> admin
+    rows = fs_recent_full("devstore_deposits", wm["devstore_deposits"], limit=100)
+    for d in rows:
+        prev = st["notify_dep_status"].get(d["id"])
+        cur = d.get("status") or ""
+        method = METHOD_NAMES.get(d.get("method"), d.get("method") or "")
+        if prev is None:
+            queue_bot_msg(f"💰 নতুন ডিপোজিট রিকোয়েস্ট!\n৳{d.get('amount')} · {method}\n"
+                          f"🧾 TrxID: {d.get('txn')}\n👤 {d.get('userName') or d.get('uid') or ''}")
+            log(f"admin notified deposit request {d['id']}")
+        elif cur != prev and cur in ("approved", "rejected"):
+            queue_bot_msg(f"{'✅' if cur=='approved' else '❌'} ডিপোজিট {cur} হয়েছে\n"
+                          f"৳{d.get('approvedAmount', d.get('amount'))} · {method}\n"
+                          f"🧾 TrxID: {d.get('txn')}\n👤 {d.get('userName') or d.get('uid') or ''}")
+            log(f"admin notified deposit {cur} {d['id']}")
+        st["notify_dep_status"][d["id"]] = cur; changed = True
+    if rows:
+        wm["devstore_deposits"] = max(r["_ut"] for r in rows); changed = True
+    # products/stock: new product or stock increase -> ALL users;
+    # other edits (upload/update) -> admin only
+    for col in ("devstore_products", "devstore_sellproducts"):
+        rows = fs_recent_full(col, wm[col], limit=100)
+        for x in rows:
+            title = x.get("title") or "প্রোডাক্ট"
+            stock = int(x.get("stockCount") or 0) + int(x.get("manualStock") or 0)
+            old = st["notify_prod_snap"].get(x["id"])
+            if old is None:
+                queue_bot_msg(f"🆕 নতুন প্রোডাক্ট এসেছে!\n📦 {title}\n"
+                              f"🛒 স্টোর খুলে এখনই দেখুন 👇", kind="broadcast")
+                log(f"broadcast new product {x['id']}")
+            elif stock > int(old[1]):
+                queue_bot_msg(f"📦 স্টক এসেছে!\n{title} — এখন {stock} পিস স্টকে আছে\n"
+                              f"🛒 স্টোর খুলে অর্ডার করুন 👇", kind="broadcast")
+                log(f"broadcast stock {x['id']} {old[1]}->{stock}")
+            elif title != old[0]:
+                queue_bot_msg(f"✏️ প্রোডাক্ট আপডেট/আপলোড হয়েছে: {title}")
+            st["notify_prod_snap"][x["id"]] = [title, stock]; changed = True
+        if rows:
+            wm[col] = max(r["_ut"] for r in rows); changed = True
+    if changed:
+        # keep state bounded
+        for k in ("notify_order_status", "notify_dep_status"):
+            if len(st[k]) > 2000:
+                st[k] = dict(list(st[k].items())[-1000:])
+        _save_state(st)
+
+def notify_loop():
+    while True:
+        try:
+            notify_events()
+        except Exception:
+            log("notify loop error:\n" + traceback.format_exc())
+            time.sleep(3)
+        time.sleep(2)
+
+def full_cycle():
+    """Orders, notifications, heartbeat, voice, backup — every 5 minutes,
+    each step isolated so one failure blocks nothing else."""
+    for name, fn in [("heartbeat", heartbeat),
+                     ("notify_manual_approvals", notify_manual_approvals),
+                     ("notify_hosted_orders", notify_hosted_orders),
+                     ("process_sell_orders", lambda: _locked_delivery(process_sell_orders)),
+                     ("process_buyer_notifications", lambda: _locked_delivery(process_buyer_notifications)),
+                     ("ensure_voice_intro", ensure_voice_intro),
+                     ("publish_catalog", publish_catalog),
+                     ("check_backup_request", check_backup_request),
+                     ("backup", backup)]:
+        try:
+            fn()
+        except Exception:
+            log(f"step {name} error:\n" + traceback.format_exc())
+
+def cycle():
+    deposit_cycle()
+    full_cycle()
+
+if __name__ == "__main__":
+    if "--test-notify" in sys.argv:
+        ok = notify_group("🧪 TEST — ডেভেলপার স্টোর নোটিফিকেশন টেস্ট\n"
+                          "এটা শুধু টেস্ট মেসেজ, কোনো আসল ডিপোজিট না।\n"
+                          "এখন থেকে ডিপোজিট অ্যাপ্রুভ হলে টাকার পরিমাণ, "
+                          "TrxID আর ইউজারসহ নোটিফিকেশন এই গ্রুপেই আসবে।")
+        print("test notify ok=" + str(ok))
+    elif "--once" in sys.argv:
+        cycle()
+        print("one cycle done")
+    elif "--backup-now" in sys.argv:
+        print("backup ok =", backup(force=True, channel=_due("last_channel_backup", 3600, initial=0)))
+    elif "--deposit-once" in sys.argv:
+        print("pending:", deposit_cycle())
+    else:
+        log("watcher started")
+        threading.Thread(target=fast_delivery_loop, daemon=True).start()
+        threading.Thread(target=notify_loop, daemon=True).start()
+        _last_full = 0
+        while True:
+            started = time.time()
+            try:
+                heartbeat()
+            except Exception:
+                log("heartbeat error:\n" + traceback.format_exc())
+            try:
+                deposit_cycle()
+            except Exception as _e:
+                log("deposit cycle error:\n" + traceback.format_exc())
+                if "429" in str(_e) or "Quota" in str(_e):
+                    log("quota backoff: sleeping 15m")
+                    time.sleep(900)
+                    continue
+            if time.time() - _last_full >= 300:
+                _last_full = time.time()
+                try:
+                    full_cycle()
+                except Exception:
+                    log("full cycle error:\n" + traceback.format_exc())
+            # ~15s between deposit checks: a 1-minute auto-reject lands
+            # at 60-80s, an exact-match approval well inside the minute.
+            time.sleep(max(3, 15 - (time.time() - started)))

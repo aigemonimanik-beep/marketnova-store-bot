@@ -331,8 +331,10 @@ def _xor_stream(key, nonce, data):
 
 def decrypt_piece(enc):
     key = stock_key()
-    if not key or not str(enc).startswith("enc1:"):
+    if not str(enc).startswith("enc1:"):
         return str(enc)
+    if not key:
+        return None
     try:
         _, nonce_b64, tag, cipher_b64 = str(enc).split(":", 3)
         nonce = base64.b64decode(nonce_b64); cipher = base64.b64decode(cipher_b64)

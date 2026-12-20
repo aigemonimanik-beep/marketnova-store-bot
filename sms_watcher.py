@@ -609,17 +609,35 @@ def _tg_api(method, payload):
         raise
 
 def send_buyer_text(tg_id, text, parse_mode=None, markup=True):
-    try:
-        payload = {"chat_id": int(tg_id), "text": text}
-        if markup:
-            payload["reply_markup"] = store_markup()
-        if parse_mode:
-            payload["parse_mode"] = parse_mode
-        result = _tg_api("sendMessage", payload)
-        return bool(result.get("ok"))
-    except Exception as e:
-        log(f"buyer DM failed: {e}")
-        return False
+    # Retry once on transient Telegram errors; log the API error
+    # description (never the message/piece contents) so a rejected
+    # delivery is never silent again (2026-12-20: >4096-char message
+    # was rejected and ok=False was swallowed, product never arrived).
+    payload = {"chat_id": int(tg_id), "text": text}
+    if markup:
+        payload["reply_markup"] = store_markup()
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    for attempt in range(2):
+        try:
+            result = _tg_api("sendMessage", payload)
+            if result.get("ok"):
+                return True
+            log("buyer DM rejected: %s %s" % (result.get("error_code"),
+                                              str(result.get("description"))[:160]))
+            retry_after = ((result.get("parameters") or {}).get("retry_after"))
+            if attempt == 0 and (result.get("error_code") == 429
+                                 or int(result.get("error_code") or 0) >= 500):
+                time.sleep(min(5, float(retry_after or 2)))
+                continue
+            return False
+        except Exception as e:
+            log(f"buyer DM failed: {e}")
+            if attempt == 0:
+                time.sleep(1)
+                continue
+            return False
+    return False
 
 def send_buyer_document(tg_id, filename, content, caption, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
     try:
@@ -647,6 +665,123 @@ def send_buyer_document(tg_id, filename, content, caption, mime="application/vnd
 def order_explain(order, how):
     return "📩 প্রোডাক্ট লিংকের ভিতরে আছে।"
 
+# ---------- copyable delivery messages (2026-12-20 owner order) ----------
+# Every piece separately in its own <code> block = one-tap copy in
+# Telegram, all pieces in one place, numbered, header says how many
+# pieces + price + total. Long orders split into consecutive messages
+# under Telegram's 4096-char limit instead of being rejected whole.
+ORDER_DM_SINCE = "2026-12-20T16:17:00+00:00"  # order-placed DM only for new orders
+
+def _bn(n):
+    return "".join("০১২৩৪৫৬৭৮৯"[int(c)] if c.isdigit() else c for c in str(n))
+
+def _money(v):
+    try:
+        f = float(v)
+    except Exception:
+        return str(v or 0)
+    return ("%g" % f)
+
+def order_summary_lines(order, qty=None):
+    title = order.get("title") or "প্রোডাক্ট"
+    q = qty if qty is not None else order.get("qty")
+    lines = ["📦 %s" % title]
+    if order.get("planLabel"):
+        lines.append("🏷️ প্ল্যান: %s" % order["planLabel"])
+    if q:
+        lines.append("🧾 কত পিস: %s পিস" % _bn(q))
+    unit = order.get("unitPrice") or order.get("planPrice")
+    if unit and q and int(q) > 1:
+        lines.append("💰 প্রতি পিস: ৳%s" % _money(unit))
+    if order.get("price") is not None:
+        lines.append("💵 মোট টাকা: ৳%s" % _money(order.get("price")))
+    return lines
+
+def split_pieces(items):
+    """Manual paste of many lines in one item -> one piece per line."""
+    items = [str(x) for x in (items or []) if str(x).strip()]
+    if len(items) == 1 and "\n" in items[0]:
+        lines = [ln.strip() for ln in items[0].splitlines() if ln.strip()]
+        if len(lines) > 1:
+            return lines
+    return items
+
+def build_delivery_messages(order, items, limit=3900):
+    """Header + numbered separate <code> blocks; split under limit."""
+    import html as _html
+    items = split_pieces(items)
+    header = ("✅ ডেলিভারি হয়েছে\n"
+              + "\n".join(order_summary_lines(order, qty=len(items)))
+              + "\n📦 মোট %s পিস দেওয়া হয়েছে" % _bn(len(items))
+              + "\n\n👇 প্রতিটা পিসে এক টিপ দিলেই কপি হবে:\n")
+    blocks = []
+    for i, x in enumerate(items):
+        piece = str(x).replace("\t", " | ")
+        block = "%s. <code>%s</code>" % (_bn(i + 1), _html.escape(piece))
+        if len(block) > limit - 80:
+            # One very long piece: chunk it, each chunk still copyable.
+            room = max(200, limit - 120)
+            chunks = [piece[j:j + room] for j in range(0, len(piece), room)]
+            for ci, ch in enumerate(chunks):
+                blocks.append("%s (%s/%s). <code>%s</code>"
+                              % (_bn(i + 1), _bn(ci + 1), _bn(len(chunks)),
+                                 _html.escape(ch)))
+        else:
+            blocks.append(block)
+    msgs, cur = [], header
+    for b in blocks:
+        if len(cur) + len(b) + 1 > limit and cur != header:
+            msgs.append(cur)
+            cur = "👇 বাকি পিসগুলো (এক টিপে কপি):\n" + b
+        elif len(cur) + len(b) + 1 > limit:
+            msgs.append(cur)
+            cur = b
+        else:
+            cur += ("\n" if not cur.endswith("\n") else "") + b
+    msgs.append(cur + STORE_NOTE)
+    return msgs
+
+def parse_xlsx_pieces(content):
+    """Owner-uploaded sheet file -> row pieces for copyable text.
+    Best-effort stdlib parse (inlineStr + sharedStrings); [] on fail."""
+    try:
+        import xml.etree.ElementTree as ET
+        zf = zipfile.ZipFile(io.BytesIO(content))
+        shared = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root:
+                shared.append("".join(t.text or "" for t in si.iter()
+                                      if t.tag.endswith("}t")))
+        sheet = next(n for n in zf.namelist()
+                     if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+        root = ET.fromstring(zf.read(sheet))
+        rows = []
+        for row in root.iter():
+            if not row.tag.endswith("}row"):
+                continue
+            cells = []
+            for c in row:
+                if not c.tag.endswith("}c"):
+                    continue
+                if c.get("t") == "inlineStr":
+                    cells.append("".join(t.text or "" for t in c.iter()
+                                         if t.tag.endswith("}t")))
+                elif c.get("t") == "s":
+                    v = next((x.text for x in c if x.tag.endswith("}v")), None)
+                    cells.append(shared[int(v)] if v is not None else "")
+                else:
+                    v = next((x.text for x in c if x.tag.endswith("}v")), "")
+                    cells.append(v or "")
+            cells = [c.strip() for c in cells if c and c.strip()]
+            if cells:
+                rows.append(" | ".join(cells))
+        # Drop a header row if it looks like labels, keep everything else.
+        return rows
+    except Exception:
+        return []
+
+
 def _mark_async(col, doc_id, fields):
     """Mark sent flags AFTER the buyer already has the product: the
     DB write (~0.6s) must not delay delivery. Immediate thread, so a
@@ -658,10 +793,14 @@ def _mark_async(col, doc_id, fields):
         except Exception as e: log(f"mark {col}/{doc_id} failed: {e}")
     threading.Thread(target=_run, daemon=True).start()
 
-def deliver_sell_order(order, items):
-    """items: plaintext rows (tab-joined cells). Send to buyer bot inbox."""
-    qty = int(order.get("qty") or len(items))
-    title = order.get("title") or "অ্যাকাউন্ট"
+def deliver_sell_order(order, items, file_part=None):
+    """items: plaintext rows. Send header + each piece as its own
+    one-tap-copy <code> block, split under Telegram's limit. Sheet
+    choice ALSO gets the file, but copyable text always arrives.
+    file_part=(filename, content, mime) appends the file as last part.
+    Progress (botSentParts) is saved after each part so a retry never
+    re-sends parts the buyer already got."""
+    items = split_pieces(items)
     tg_id = order.get("tgId")
     if not tg_id:
         user = fs_get("devstore_users", order.get("uid") or "") or {}
@@ -672,26 +811,36 @@ def deliver_sell_order(order, items):
                {"deliveryText": "\n".join(items), "botSent": True},
                mask=["deliveryText", "botSent"])
         return True
-    if order.get("deliveryFmt") == "sheet":
+    if file_part is None and order.get("deliveryFmt") == "sheet" and items:
         rows = [str(x).split("\t") for x in items]
-        caption = ("✅ ডেলিভারি হয়েছে\n"
-                   + order_explain(order, "শিট ফাইল খুললেই সব দেখতে পারবেন।")
-                   + STORE_NOTE)[:1000]
-        ok = send_buyer_document(tg_id, "order-accounts.xlsx",
-                                 make_xlsx(rows), caption)
-    else:
-        import html as _html
-        lines = "\n".join("%d. <code>%s</code>" % (i + 1, _html.escape(str(x).replace("\t", " | ")))
-                           for i, x in enumerate(items))
-        ok = send_buyer_text(tg_id,
-            "✅ ডেলিভারি হয়েছে\n"
-            + order_explain(order, "লাইনে এক টিপ দিলেই কপি হবে।")
-            + "\n\n👇 এক টিপে কপি করুন:\n" + lines + STORE_NOTE,
-            parse_mode="HTML")
-    if ok:
-        _mark_async("devstore_orders", order["id"],
-                    {"botSent": True, "resendRequested": False})
-    return ok
+        file_part = ("order-accounts.xlsx", make_xlsx(rows),
+                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    msgs = build_delivery_messages(order, items) if items else []
+    total_parts = len(msgs) + (1 if file_part else 0)
+    done = int(order.get("botSentParts") or 0)
+    if done >= total_parts and total_parts:
+        done = 0  # stale progress from an older delivery shape
+    for idx in range(done, total_parts):
+        if idx < len(msgs):
+            ok = send_buyer_text(tg_id, msgs[idx], parse_mode="HTML",
+                                 markup=(idx == total_parts - 1))
+        else:
+            fname, content, mime = file_part
+            caption = ("✅ ডেলিভারি হয়েছে\n"
+                       + "\n".join(order_summary_lines(order, qty=len(items) or order.get("qty")))
+                       + "\n📊 শিট ফাইলও দেওয়া হলো" + STORE_NOTE)[:1000]
+            ok = send_buyer_document(tg_id, fname, content, caption, mime=mime)
+        if not ok:
+            log(f"delivery part {idx + 1}/{total_parts} failed order {order.get('id')}; will retry")
+            return False
+        try:
+            fs_put("devstore_orders", order["id"],
+                   {"botSentParts": idx + 1}, mask=["botSentParts"])
+        except Exception as e:
+            log(f"botSentParts save failed {order.get('id')}: {e}")
+    _mark_async("devstore_orders", order["id"],
+                {"botSent": True, "resendRequested": False, "botSentParts": 0})
+    return True
 
 def claim_stock_pieces(product_id, qty):
     taken = []
@@ -753,7 +902,7 @@ def _restore_plan_stock(order, qty):
 def process_sell_orders(orders=None):
     if orders is None:
         orders = fs_query("devstore_orders", [("kind", "sell")],
-                        ["kind","option","status","qty","productId","uid","price","title","userName","tgId","createdAt","botSent","deliveryFileId","deliveryItemsEnc","groupNotified","resendRequested","planIdx","planLabel","planStockUsed"], limit=500)
+                        ["kind","option","status","qty","productId","uid","price","title","userName","tgId","createdAt","botSent","deliveryFileId","deliveryItemsEnc","groupNotified","resendRequested","planIdx","planLabel","planStockUsed","deliveryFmt","unitPrice","planPrice","botSentParts"], limit=500)
     for o in orders:
         if o.get("kind") != "sell":
             continue
@@ -811,15 +960,12 @@ def process_sell_orders(orders=None):
                     content = b""
             except Exception:
                 content = b""
-            if content and send_buyer_document(
-                    tg_id, f.get("fileName") or "order-accounts.xlsx", content,
-                    ("✅ ডেলিভারি হয়েছে\n"
-                     + order_explain(o, "শিট ফাইল খুললেই সব দেখতে পারবেন।")
-                     + STORE_NOTE)[:1000],
-                    mime=f.get("mime") or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
-                _mark_async("devstore_orders", o["id"],
-                            {"botSent": True, "resendRequested": False})
-                log(f"manual sheet-file order {o['id']} sent to buyer inbox")
+            if content:
+                pieces = parse_xlsx_pieces(content)
+                if deliver_sell_order(o, pieces, file_part=(
+                        f.get("fileName") or "order-accounts.xlsx", content,
+                        f.get("mime") or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")):
+                    log(f"manual sheet-file order {o['id']} sent to buyer inbox pieces={len(pieces)}")
         # Manual/manual-sell delivered by admin, or resend requested.
         elif o.get("status") == "delivered" and o.get("deliveryItemsEnc") \
                 and (not o.get("botSent") or o.get("resendRequested")):
@@ -886,38 +1032,45 @@ def process_buyer_notifications(orders=None):
                 if content:
                     ok = send_buyer_document(
                         tg_id, f.get("fileName") or "product-file", content,
-                        "✅ ডেলিভারি হয়েছে\n💻 %s" % title + STORE_NOTE,
+                        ("✅ ডেলিভারি হয়েছে\n" + "\n".join(order_summary_lines(o)) + STORE_NOTE)[:1000],
                         mime=f.get("mime") or "application/octet-stream")
             except Exception as e:
                 log(f"buyer file DM failed {o['id']}: {e}")
             if not ok:
                 ok = send_buyer_text(tg_id,
-                    "✅ ডেলিভারি হয়েছে\n💻 %s" % title + STORE_NOTE)
+                    "✅ ডেলিভারি হয়েছে\n" + "\n".join(order_summary_lines(o)) + STORE_NOTE)
             if ok:
                 _mark_async("devstore_orders", o["id"], {"buyerDmSent": True})
                 log(f"buyer file DM sent {o['id']}")
-        # Hosted / manual request received.
-        if status in ("pending-live", "pending-delivery") and option in ("host", "manual") \
-                and not o.get("buyerDmReceived") and _recent(o.get("createdAt")):
-            what = "🚀 হোস্টসহ লাইভ রিকোয়েস্ট" if option == "host" else "🤝 ম্যানুয়াল অর্ডার"
+        # Order placed (ALL types): pieces/price/total + wait, at once.
+        if status != "rejected" and not o.get("buyerDmOrderPlaced") \
+                and not o.get("buyerDmReceived") \
+                and _parse_ts(o.get("createdAt")) \
+                and _parse_ts(o.get("createdAt")) >= _parse_ts(ORDER_DM_SINCE):
             if send_buyer_text(tg_id,
-                    "Loading....\nঅপেক্ষা করুন\nবটের ইনবক্সে চলে যাবে",
-                    markup=False):
-                _mark_async("devstore_orders", o["id"], {"buyerDmReceived": True})
-                log(f"buyer received DM sent {o['id']}")
+                    "🛒 অর্ডার হয়ে গেছে!\n"
+                    + "\n".join(order_summary_lines(o))
+                    + "\n\n⏳ অপেক্ষা করুন, ডেলিভারি দেওয়া হচ্ছে।"
+                    + "\n📩 প্রোডাক্ট এই বটের ইনবক্সেই পাবেন।" + STORE_NOTE):
+                _mark_async("devstore_orders", o["id"],
+                            {"buyerDmOrderPlaced": True, "buyerDmReceived": True})
+                log(f"buyer order-placed DM sent {o['id']}")
         # Hosted delivery done: message + links to buyer inbox.
         if option == "host" and status == "done" and not o.get("buyerDmDelivered") \
                 and _recent(o.get("deliveredAt") or o.get("createdAt")):
-            lines = ["✅ ডেলিভারি হয়েছে", "📦 %s" % title]
+            import html as _html
+            lines = ["✅ ডেলিভারি হয়েছে"] + order_summary_lines(o)
             if o.get("deliveryMsg"):
-                lines.append("\n✉️ %s" % o["deliveryMsg"])
+                for ln in split_pieces([o["deliveryMsg"]]):
+                    lines.append("\n✉️ <code>%s</code>" % _html.escape(ln))
             if o.get("userLink") or o.get("liveLink"):
-                lines.append("\n👥 ইউজার লিংক:\n%s"
-                             % (o.get("userLink") or o.get("liveLink")))
+                lines.append("\n👥 ইউজার লিংক (এক টিপে কপি):\n<code>%s</code>"
+                             % _html.escape(o.get("userLink") or o.get("liveLink")))
             if o.get("adminLink"):
-                lines.append("\n🔐 অ্যাডমিন লিংক:\n%s"
-                             % o["adminLink"])
-            if send_buyer_text(tg_id, "\n".join(lines) + STORE_NOTE):
+                lines.append("\n🔐 অ্যাডমিন লিংক (এক টিপে কপি):\n<code>%s</code>"
+                             % _html.escape(o["adminLink"]))
+            if send_buyer_text(tg_id, "\n".join(lines) + STORE_NOTE,
+                               parse_mode="HTML"):
                 _mark_async("devstore_orders", o["id"], {"buyerDmDelivered": True})
                 log(f"buyer hosted-delivery DM sent {o['id']}")
         # Rejected/refunded (hosted/manual): tell buyer, money back.

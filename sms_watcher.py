@@ -728,10 +728,32 @@ def claim_stock_pieces(product_id, qty):
                    mask=["stockCount"])
     return taken
 
+def _restore_plan_stock(order, qty):
+    """Per-plan stock: give the reserved pieces back to that plan only."""
+    try:
+        prod = fs_get("devstore_sellproducts", order.get("productId") or "")
+        if not prod:
+            return
+        plans = [dict(x) if isinstance(x, dict) else x
+                 for x in (prod.get("plans") or [])]
+        i = order.get("planIdx")
+        if not (isinstance(i, int) and 0 <= i < len(plans)
+                and str(plans[i].get("label") or "") == str(order.get("planLabel") or "")):
+            i = next((j for j, x in enumerate(plans)
+                      if isinstance(x, dict)
+                      and str(x.get("label") or "") == str(order.get("planLabel") or "")), -1)
+        if i < 0 or plans[i].get("stock") is None:
+            return
+        plans[i]["stock"] = max(0, int(plans[i].get("stock") or 0)) + int(qty or 0)
+        fs_put("devstore_sellproducts", prod["id"], {"plans": plans}, mask=["plans"])
+        log(f"plan stock restored order {order.get('id')} +{qty}")
+    except Exception:
+        log("plan stock restore error:\n" + traceback.format_exc())
+
 def process_sell_orders(orders=None):
     if orders is None:
         orders = fs_query("devstore_orders", [("kind", "sell")],
-                        ["kind","option","status","qty","productId","uid","price","title","userName","tgId","createdAt","botSent","deliveryFileId","deliveryItemsEnc","groupNotified","resendRequested"], limit=500)
+                        ["kind","option","status","qty","productId","uid","price","title","userName","tgId","createdAt","botSent","deliveryFileId","deliveryItemsEnc","groupNotified","resendRequested","planIdx","planLabel","planStockUsed"], limit=500)
     for o in orders:
         if o.get("kind") != "sell":
             continue
@@ -750,6 +772,8 @@ def process_sell_orders(orders=None):
                         fs_put("devstore_sellproducts", o["productId"],
                                {"stockCount": int(prod.get("stockCount") or 0) + len(enc_items)},
                                mask=["stockCount"])
+                if o.get("planStockUsed"):
+                    _restore_plan_stock(o, qty)
                 change_balance(o["uid"], float(o.get("price") or 0), True, reason="refund", ref=o["id"])
                 fs_put("devstore_orders", o["id"],
                        {"status": "rejected",
@@ -1257,11 +1281,17 @@ def fast_delivery_loop():
         try:
             rows = fs_recent_full("devstore_orders", watermark, limit=100)
             if rows or first:
-                if rows:
-                    # Advance before processing so a confirm landing
-                    # mid-run is picked up next poll, never missed.
-                    watermark = max(r["_ut"] for r in rows)
-                if _delivery_lock.acquire(blocking=False):
+                # DELIVERY-DELAY FIX (2026-12-20): the watermark used to
+                # advance BEFORE the lock check, so if full_cycle held
+                # the delivery lock (or processing raised), those changed
+                # orders were silently dropped and only re-scanned by
+                # full_cycle up to 5 minutes later -- the owner saw
+                # manual delivery reach the buyer inbox very late.
+                # Now: wait for the lock (bounded), process, and only
+                # then advance; on any error the rows are retried next
+                # poll. Sends are flag-guarded (botSent/buyerDm*), so a
+                # retry never double-sends.
+                if _delivery_lock.acquire(timeout=20):
                     try:
                         if first:
                             process_sell_orders()
@@ -1271,11 +1301,14 @@ def fast_delivery_loop():
                             orders = rows  # data came with the poll
                             process_sell_orders(orders)
                             process_buyer_notifications(orders)
+                        if rows:
+                            watermark = max(r["_ut"] for r in rows)
                     finally:
                         _delivery_lock.release()
+                # lock busy >20s: watermark untouched, retry next poll
         except Exception:
             log("fast delivery error: " + str(sys.exc_info()[1])[:200])
-            time.sleep(10)
+            time.sleep(2)
         # Poll call itself takes ~0.3s; short pause keeps detection
         # delay low without hammering Supabase (tiny id-only response).
         time.sleep(max(0.02, 0.35 - (time.time() - started)))

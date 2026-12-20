@@ -137,7 +137,26 @@ def photo_data_uri(user_id):
         print("photo err", e, flush=True)
         return ""
 
+ADMIN_TG_ID = "7169508726"  # owner: new-user /start notification
+NEW_USER_NOTIFY_SINCE = "2026-12-20T16:00:00+00:00"  # deploy time (UTC)
 _registered = {}
+def _notify_new_user(frm, name):
+    """First time ever this user starts the bot -> tell the owner at once
+    with name, @username and Telegram ID. Called only for a brand-new
+    user record created after this update, so existing users never
+    trigger it (no flood), and the persisted record makes it once-ever
+    across restarts."""
+    uname = frm.get("username") or ""
+    text = ("🆕 নতুন ইউজার বটে ঢুকেছে!\n"
+            f"👤 নাম: {name}\n"
+            + (f"🔗 ইউজারনেম: @{uname}\n" if uname else "🔗 ইউজারনেম: নেই\n")
+            + f"🆔 টেলিগ্রাম আইডি: {frm['id']}")
+    try:
+        api("sendMessage", {"chat_id": int(ADMIN_TG_ID), "text": text})
+        print("new user notified admin", frm["id"], flush=True)
+    except Exception as e:
+        print("new user notify err", e, flush=True)
+
 def register_user(frm):
     """Bot diye dhuklei user toiri: Telegram name/username/ID/photo admin-e dekha jabe.
     Existing balance/history kokhono overwrite hoy na (mask merge)."""
@@ -159,10 +178,17 @@ def register_user(frm):
         try:
             existing = fs_get("devstore_users", uid)
             if existing:
+                # Already known (incl. everyone from before this update):
+                # never notify. Backfill the seen flag once, merge-only.
+                if not existing.get("adminNotifiedNew"):
+                    patch = dict(patch, adminNotifiedNew=True)
                 fs_put("devstore_users", uid, patch, mask=list(patch.keys()))
             else:
-                doc = dict(patch, balance=0, banned=False, createdAt=now)
+                doc = dict(patch, balance=0, banned=False, createdAt=now,
+                           adminNotifiedNew=True)
                 fs_put("devstore_users", uid, doc)
+                if now >= NEW_USER_NOTIFY_SINCE and str(frm["id"]) != ADMIN_TG_ID:
+                    _notify_new_user(frm, name)
             _registered[uid] = sig; _registered[uid + ":at"] = time.time()
             print("registered", uid, name, "photo" if photo else "no-photo", flush=True)
             return

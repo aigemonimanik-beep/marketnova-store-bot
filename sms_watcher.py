@@ -6,11 +6,12 @@ sell bot (@MarketNovaShopBot) pipeline WITHOUT touching the sell bot:
 this process only READS the sell bot's data.json (atomic-replace writes,
 safe to read) sms_records, syncs them to Firestore devstore_sms, and
 auto-approves pending devstore deposits only on exact full-amount +
-new TrxID match. Suspicious / short / duplicate / no-SMS stays pending.
-
-Cross-shop double-claim guard: a TrxID already present in sell-bot
-deposits (pending or approved) is never auto-credited here; it is
-flagged suspicious and left pending for the owner.
+new TrxID match, within settings.autoRejectMinutes (owner: 1 minute):
+paid + exact SMS match confirms, otherwise the unmatched deposit is
+auto-rejected when that minute ends. A TrxID submitted a second time
+(same app, already-used SMS, or already present in sell-bot deposits)
+is cancelled immediately and can never confirm, even if auto-deposit
+is switched off (manual queue) -- it never sits pending for approval.
 """
 import base64, hashlib, hmac, io, json, os, sys, time, subprocess, traceback, urllib.request, uuid, zipfile, threading
 from xml.sax.saxutils import escape as xml_escape
@@ -118,6 +119,42 @@ def sync_sms(sell):
                mask=["smsWatermark"])
     if added:
         log(f"synced {added} SMS record(s) (first_run={first_run})")
+    # Cross-shop guard that also works on GitHub: the local sync process
+    # can see sell-bot deposits, GitHub cannot. When the set of sell-bot
+    # TrxIDs changes, mark any matching SMS as used by the sell bot, so
+    # the GitHub watcher cancels a second claim here instead of paying
+    # the same payment twice. Never overwrites a devstore claim.
+    global _sell_txn_fingerprint
+    try:
+        _sell_txn_fingerprint
+    except NameError:
+        _sell_txn_fingerprint = None
+    sell_txns = frozenset(
+        str(d.get("txn") or "").strip().upper()
+        for d in sell.get("deposits", [])
+        if d.get("status") in ("pending", "approved")
+        and str(d.get("txn") or "").strip())
+    if sell_txns != _sell_txn_fingerprint:
+        for r in sell.get("sms_records", []):
+            txn_up = str(r.get("txn") or "").strip().upper()
+            if not txn_up or txn_up not in sell_txns:
+                continue
+            cur = fs_get_fields("devstore_sms", txn_up,
+                                ["usedByDepositId"], fresh=True)
+            if cur is None:
+                fs_put("devstore_sms", txn_up, {
+                    "txn": str(r.get("txn")).strip(),
+                    "amount": float(r["amount"]) if r.get("amount") is not None else None,
+                    "method": r.get("method"), "at": r.get("at"),
+                    "usedByDepositId": "sell-bot",
+                    "source": "sell-bot-sms-feed"})
+                log(f"sms {txn_up} marked used by sell bot (cross-shop guard)")
+            elif not cur.get("usedByDepositId"):
+                fs_put("devstore_sms", txn_up,
+                       {"usedByDepositId": "sell-bot"},
+                       mask=["usedByDepositId"])
+                log(f"sms {txn_up} marked used by sell bot (cross-shop guard)")
+        _sell_txn_fingerprint = sell_txns
     return added
 
 DEP_FIELDS = ["uid", "userName", "userPhone", "method", "amount", "txn",
@@ -128,8 +165,63 @@ def pending_deposits():
     return fs_query("devstore_deposits", [("status", "pending")],
                     DEP_FIELDS, limit=200)
 
+_dup_checked_ids = set()
+
+def _cancel_duplicate(dep, reason):
+    """Second submit of a TrxID: cancel now, never confirm, never leave
+    pending where a manual approve could still credit it. CAS claim so
+    an already-decided deposit is never flipped."""
+    try:
+        fs_put("devstore_deposits", dep["id"],
+               {"status": "rejected", "autoRejected": True,
+                "duplicateRejected": True, "suspicious": True,
+                "suspiciousReason": reason,
+                "decidedAt": datetime.now(Dhaka).isoformat()},
+               mask=["status", "autoRejected", "duplicateRejected",
+                     "suspicious", "suspiciousReason", "decidedAt"],
+               precondition_ut=dep.get("_ut"))
+    except Exception as e:
+        log(f"deposit {dep['id']} duplicate-cancel skipped (already decided?): {e}")
+        return False
+    log(f"deposit {dep['id']} DUPLICATE-CANCELLED txn={dep.get('txn')} "
+        f"user={dep.get('uid')} reason={reason}")
+    notify_group(f"❌ ডেভেলপার স্টোর: ডুপ্লিকেট ডিপোজিট বাতিল হয়েছে\n"
+                 f"💰 পরিমাণ: ৳{dep.get('amount')} · {METHOD_NAMES.get(dep.get('method'), dep.get('method') or '')}\n"
+                 f"🧾 TrxID: {dep.get('txn')}\n"
+                 f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
+                 f"একই TrxID দুইবার জমা দেওয়া হয়েছে, তাই দ্বিতীয়টা বাতিল। "
+                 f"এটা কনফার্ম হবে না।")
+    return True
+
+def _prior_duplicate(dep, txn_up):
+    """Any earlier deposit in this app with the same TrxID (any status),
+    or an already-approved one. Case variants checked like the app."""
+    if dep["id"] in _dup_checked_ids:
+        return None
+    key = (str(dep.get("createdAt") or ""), str(dep["id"]))
+    seen_ids = set()
+    for variant in {str(dep.get("txn") or "").strip(), txn_up, txn_up.lower()}:
+        if not variant:
+            continue
+        for other in fs_query("devstore_deposits", [("txn", variant)],
+                              ["txn", "status", "createdAt"], limit=50):
+            if other["id"] == dep["id"] or other["id"] in seen_ids:
+                continue
+            seen_ids.add(other["id"])
+            if str(other.get("txn") or "").strip().upper() != txn_up:
+                continue
+            okey = (str(other.get("createdAt") or ""), str(other["id"]))
+            if okey < key or other.get("status") == "approved":
+                return other
+    if len(_dup_checked_ids) > 5000:
+        _dup_checked_ids.clear()
+    _dup_checked_ids.add(dep["id"])
+    return None
+
 def match_deposits(sell, settings=None, pending=None):
     """Exact amount + new TrxID + method SMS match auto-approves.
+    Duplicate TrxID (second submit / used SMS / sell-bot claim) is
+    cancelled immediately, even when auto-deposit is off.
     Returns the deposits still pending after matching (for expiry)."""
     if settings is None:
         settings = fs_get_fields("devstore_settings", "main",
@@ -137,25 +229,45 @@ def match_deposits(sell, settings=None, pending=None):
                                  fresh=True) or {}
     if pending is None:
         pending = pending_deposits()
-    if not settings.get("autoDeposit", True):
-        return pending
+    auto_on = bool(settings.get("autoDeposit", True))
     sell_txns = {str(d.get("txn") or "").strip().upper()
                  for d in sell.get("deposits", [])
                  if d.get("status") in ("pending", "approved")}
     still = []
-    for dep in pending:
+    seen_txn = {}
+    # Earliest submit first, so the first claim is the one that can
+    # confirm and every later submit of that TrxID is the duplicate.
+    for dep in sorted(pending,
+                      key=lambda d: (str(d.get("createdAt") or ""),
+                                     str(d.get("id") or ""))):
+        txn_up = str(dep.get("txn") or "").strip().upper()
+        if txn_up:
+            if txn_up in seen_txn:
+                _cancel_duplicate(dep, "same TrxID submitted twice")
+                continue
+            seen_txn[txn_up] = dep["id"]
+            if txn_up in sell_txns:
+                _cancel_duplicate(dep, "same TrxID already used in sell bot")
+                continue
+            if _prior_duplicate(dep, txn_up):
+                _cancel_duplicate(dep, "same TrxID already submitted in this app")
+                continue
         if dep.get("method") not in ("bkash", "nagad"):
             still.append(dep)
             continue
-        txn_up = str(dep.get("txn") or "").strip().upper()
         sms = fs_get_fields("devstore_sms", txn_up,
                             ["txn", "amount", "method", "usedByDepositId"],
-                            fresh=True)
+                            fresh=True) if txn_up else None
+        if sms and sms.get("usedByDepositId") \
+                and sms.get("usedByDepositId") != dep["id"]:
+            # Consumed / pre-existing / sell-bot SMS: second claim.
+            _cancel_duplicate(dep, "TrxID SMS already used")
+            continue
+        if not auto_on:
+            still.append(dep)  # manual queue; duplicates already cancelled
+            continue
         if not sms:
             still.append(dep)  # no SMS yet -> stays pending, never credits
-            continue
-        if sms.get("usedByDepositId"):
-            still.append(dep)  # stale/pre-existing or consumed SMS
             continue
         amount_ok = (sms.get("amount") is not None
                      and abs(float(sms["amount"]) - float(dep.get("amount") or 0)) < 0.01)
@@ -165,17 +277,13 @@ def match_deposits(sell, settings=None, pending=None):
             suspicious_reason = f"amount mismatch SMS={sms.get('amount')} user={dep.get('amount')}"
         elif not method_ok:
             suspicious_reason = f"method mismatch SMS={sms.get('method')} user={dep.get('method')}"
-        elif txn_up in sell_txns:
-            suspicious_reason = "same TrxID already used in sell bot"
-        elif fs_query("devstore_deposits",
-                      [("txn", dep.get("txn")), ("status", "approved")],
-                      ["status"], limit=1):
-            suspicious_reason = "duplicate TrxID already approved in this app"
         if suspicious_reason:
             if not dep.get("suspicious"):
-                fs_put("devstore_deposits", dep["id"],
+                rows = fs_put("devstore_deposits", dep["id"],
                        {"suspicious": True, "suspiciousReason": suspicious_reason},
                        mask=["suspicious", "suspiciousReason"])
+                if rows and isinstance(rows, list) and rows[0].get("updated_at"):
+                    dep["_ut"] = rows[0]["updated_at"]
                 dep["suspicious"] = True
                 log(f"deposit {dep['id']} suspicious: {suspicious_reason}")
                 notify_group(f"⚠️ ডেভেলপার স্টোর: সন্দেহজনক ডিপোজিট পেন্ডিংয়ে রাখা হয়েছে\n"
@@ -184,6 +292,12 @@ def match_deposits(sell, settings=None, pending=None):
                              f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
                              f"কারণ: {suspicious_reason}\nঅ্যাডমিন প্যানেলে দেখে অ্যাপ্রুভ/রিজেক্ট করুন।")
             still.append(dep)
+            continue
+        sms_now = fs_get_fields("devstore_sms", txn_up,
+                                ["usedByDepositId"], fresh=True)
+        if sms_now and sms_now.get("usedByDepositId") \
+                and sms_now.get("usedByDepositId") != dep["id"]:
+            _cancel_duplicate(dep, "TrxID SMS already used")
             continue
         # exact match -> CLAIM first (CAS on updateTime): only the claimer
         # credits, so a double run/manual approve can never double-credit.
@@ -249,10 +363,15 @@ def expire_deposits(settings=None, pending=None):
             created_dt = created_dt.replace(tzinfo=timezone.utc)
         if (now - created_dt).total_seconds() < minutes * 60:
             continue
-        fs_put("devstore_deposits", dep["id"],
-               {"status": "rejected", "autoRejected": True,
-                "decidedAt": datetime.now(Dhaka).isoformat()},
-               mask=["status", "autoRejected", "decidedAt"])
+        try:
+            fs_put("devstore_deposits", dep["id"],
+                   {"status": "rejected", "autoRejected": True,
+                    "decidedAt": datetime.now(Dhaka).isoformat()},
+                   mask=["status", "autoRejected", "decidedAt"],
+                   precondition_ut=dep.get("_ut"))
+        except Exception as e:
+            log(f"deposit {dep['id']} auto-reject skipped (already decided?): {e}")
+            continue
         log(f"deposit {dep['id']} AUTO-REJECTED after {minutes} min unmatched "
             f"txn={dep.get('txn')} user={dep.get('uid')}")
         notify_group(f"❌ ডেভেলপার স্টোর: ডিপোজিট অটো বাতিল হয়েছে (সময় শেষ)\n"
@@ -260,7 +379,8 @@ def expire_deposits(settings=None, pending=None):
                      f"🧾 TrxID: {dep.get('txn')}\n"
                      f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
                      f"⏰ {int(minutes)} মিনিটে SMS-এর সাথে মিল পাওয়া যায়নি, তাই বাতিল। "
-                     f"টাকা সত্যিই এসে থাকলে ইউজারকে আবার জমা দিতে বলুন।")
+                     f"একই TrxID আবার জমা দিলে সেটাও বাতিল হবে; টাকা সত্যিই "
+                     f"এসে থাকলে অ্যাডমিন নিজে দেখে সিদ্ধান্ত নিন।")
 
 def notify_manual_approvals():
     """Manual approvals happen in the web admin panel (Firestore only), so

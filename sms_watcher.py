@@ -1009,6 +1009,16 @@ def process_sell_orders(orders=None):
         # Manual delivery as owner-uploaded Google Sheet file.
         elif o.get("status") == "delivered" and o.get("deliveryFileId") \
                 and (not o.get("botSent") or o.get("resendRequested")):
+            # CAS-claim before sending: local delivery_only also sends
+            # these; without claim both hosts could double-send the file.
+            try:
+                fs_put("devstore_orders", o["id"],
+                       {"botSent": True, "resendRequested": False,
+                        "deliveryClaimBy": "watcher"},
+                       mask=["botSent", "resendRequested", "deliveryClaimBy"],
+                       precondition_ut=o.get("_ut"))
+            except Exception:
+                continue
             tg_id = _buyer_tg(o)
             if not tg_id:
                 fs_put("devstore_orders", o["id"], {"botSent": True}, mask=["botSent"])
@@ -1031,20 +1041,39 @@ def process_sell_orders(orders=None):
                         f.get("fileName") or "order-accounts.xlsx", content,
                         f.get("mime") or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")):
                     log(f"manual sheet-file order {o['id']} sent to buyer inbox pieces={len(pieces)}")
+                else:
+                    fs_put("devstore_orders", o["id"], {"botSent": False},
+                           mask=["botSent"])
         # Manual/manual-sell delivered by admin, or resend requested.
         elif o.get("status") == "delivered" and o.get("deliveryItemsEnc") \
                 and (not o.get("botSent") or o.get("resendRequested")):
+            # No stock key here (GitHub): local delivery_only owns these.
+            # Never claim/mark them, or local delivery gets blocked.
+            if not stock_key():
+                continue
+            try:
+                fs_put("devstore_orders", o["id"],
+                       {"botSent": True, "resendRequested": False,
+                        "deliveryClaimBy": "watcher"},
+                       mask=["botSent", "resendRequested", "deliveryClaimBy"],
+                       precondition_ut=o.get("_ut"))
+            except Exception:
+                continue
             items = [decrypt_piece(x) for x in o["deliveryItemsEnc"]]
             if any(x is None for x in items):
                 # Wrong/missing STOCK_KEY on this host: pieces exist but
                 # cannot be decrypted, so nothing can be sent. Mark it
                 # visibly instead of silently retrying forever.
                 log(f"sell order {o['id']} decrypt failed on send (stock key mismatch?)")
+                fs_put("devstore_orders", o["id"], {"botSent": False},
+                       mask=["botSent"])
                 _mark_delivery_error(o, "decrypt_failed_stock_key")
                 continue
             if deliver_sell_order(o, items):
                 log(f"sell order {o['id']} sent to buyer inbox")
             else:
+                fs_put("devstore_orders", o["id"], {"botSent": False},
+                       mask=["botSent"])
                 _mark_delivery_error(o, "send_failed")
         # Notify owner group once for manual pending orders.
         if o.get("option") == "manual" and o.get("status") == "pending-delivery" \

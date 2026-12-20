@@ -8,10 +8,10 @@ safe to read) sms_records, syncs them to Firestore devstore_sms, and
 auto-approves pending devstore deposits only on exact full-amount +
 new TrxID match. Owner rule (2026-12-20): phone/data on -> exact SMS
 match confirms within ~1 minute; phone/data off -> no SMS can arrive,
-so an unmatched deposit is NOT rejected at 1 minute (users would blame
-the owner) -- it stays pending with a wait message for up to 24 hours,
-and an exact match at any time in that window approves it. Only after
-24 hours unmatched (plus a short fresh-feed grace) is it auto-rejected. A TrxID submitted a second time
+so an unmatched deposit is NEVER auto-rejected (owner rule
+2026-12-20 15:34: SMS match -> auto-approve; SMS no match -> admin
+rejects manually by hand only). It stays pending indefinitely with a
+wait message, and an exact match at any time approves it. A TrxID submitted a second time
 (same app, already-used SMS, or already present in sell-bot deposits)
 is cancelled immediately and can never confirm, even if auto-deposit
 is switched off (manual queue) -- it never sits pending for approval.
@@ -225,7 +225,7 @@ def match_deposits(sell, settings=None, pending=None):
     """Exact amount + new TrxID + method SMS match auto-approves.
     Duplicate TrxID (second submit / used SMS / sell-bot claim) is
     cancelled immediately, even when auto-deposit is off.
-    Returns the deposits still pending after matching (for expiry)."""
+    Returns deposits still pending (manual admin reject only)."""
     if settings is None:
         settings = fs_get_fields("devstore_settings", "main",
                                  ["autoDeposit", "autoRejectMinutes"],
@@ -338,9 +338,9 @@ def match_deposits(sell, settings=None, pending=None):
 # sms_sync_only -> devstore_sms. If that feed is down, "no SMS match"
 # proves nothing, so auto-rejecting would falsely reject real payments.
 # sms_sync_only stamps smsFeedBeat every ~30s; if stale (>90s) unmatched
-# deposits stay pending (duplicates still cancel, exact matches still
-# approve). When feed returns, deposits get a fresh autoRejectMinutes
-# window from the return time before any reject.
+# deposits stay pending forever (duplicates still cancel, exact
+# matches still approve; unmatched are manual-reject only, never
+# auto-rejected -- owner rule 2026-12-20 15:34).
 SMS_FEED_STALE_SECONDS = 90
 _feed_state = {"stale": None, "fresh_since": None, "notified": False}
 
@@ -372,7 +372,7 @@ def _sms_feed_status():
                        mask=["smsFeedFreshSince"])
             except Exception:
                 pass
-            log("sms feed back fresh; reject window restarted")
+            log("sms feed back fresh; matching resumes")
         elif _feed_state["fresh_since"] is None:
             fs_since = None
             try:
@@ -387,84 +387,27 @@ def _sms_feed_status():
     else:
         if not _feed_state["stale"]:
             log(f"sms feed STALE (last beat {w.get('smsFeedBeat')}); "
-                f"auto-reject paused, deposits stay pending")
+                f"deposits stay pending (never auto-rejected)")
         if not _feed_state["notified"]:
             _feed_state["notified"] = True
             notify_group("⚠️ ডেভেলপার স্টোর: SMS ফিড বন্ধ আছে\n"
-                         "ডিপোজিট অটো-রিজেক্ট থামিয়ে রাখা হয়েছে, আসল "
-                         "টাকার ডিপোজিট ভুল করে বাতিল হবে না। ফোন চালু + "
-                         "ডেটা অন আছে কিনা দেখুন। ফিড ফিরলে মিলিয়ে "
-                         "কনফার্ম/রিজেক্ট হবে।")
+                         "ডিপোজিট পেন্ডিং আছে, অটো বাতিল হবে না। ফোন চালু + "
+                         "ডেটা অন আছে কিনা দেখুন। ফিড ফিরলে SMS মিললে "
+                         "অটো কনফার্ম হবে; না মিললে অ্যাডমিন নিজে হাতে "
+                         "রিজেক্ট করবেন।")
     _feed_state["stale"] = not fresh
     return fresh, _feed_state["fresh_since"]
 
-UNMATCHED_HOLD_HOURS = 24
-
 def expire_deposits(settings=None, pending=None):
-    """Unmatched deposits stay pending up to 24 hours, never rejected
-    at settings.autoRejectMinutes (owner: 1 minute): no SMS match in
-    1 minute most likely means his phone/data is off, and rejecting a
-    real payment then would make users blame him. Buyer sees a wait
-    message; an exact SMS match at any time approves (match_deposits
-    runs first every cycle, no age limit). autoRejectMinutes=0/OFF or
-    auto-deposit off still means never auto-reject (manual queue).
-    After 24h unmatched -- plus autoRejectMinutes of fresh SMS feed
-    after a feed outage, so a returning phone gets its chance to
-    confirm first -- the deposit is auto-rejected and group notified."""
-    if settings is None:
-        settings = fs_get_fields("devstore_settings", "main",
-                                 ["autoDeposit", "autoRejectMinutes"],
-                                 fresh=True) or {}
-    try:
-        minutes = float(settings.get("autoRejectMinutes") or 0)
-    except (TypeError, ValueError):
-        minutes = 0
-    if minutes <= 0:
-        return
-    if not settings.get("autoDeposit", True):
-        return  # auto off = manual confirm only; never auto-reject his queue
-    if pending is None:
-        pending = pending_deposits()
-    fresh, fresh_since = _sms_feed_status()
-    if not fresh:
-        return  # feed down: never false-reject a real payment
-    now = datetime.now(timezone.utc)
-    for dep in pending:
-        if dep.get("status") != "pending":
-            continue
-        created = dep.get("createdAt")
-        try:
-            created_dt = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            continue
-        if created_dt.tzinfo is None:
-            created_dt = created_dt.replace(tzinfo=timezone.utc)
-        earliest = created_dt + timedelta(hours=UNMATCHED_HOLD_HOURS)
-        if fresh_since and created_dt < fresh_since:
-            # Feed was down (phone/data off): give the returning feed
-            # autoRejectMinutes to deliver the SMS and confirm first.
-            earliest = max(earliest,
-                           fresh_since + timedelta(minutes=minutes))
-        if now < earliest:
-            continue  # still in 24h wait window: pending, not rejected
-        try:
-            fs_put("devstore_deposits", dep["id"],
-                   {"status": "rejected", "autoRejected": True,
-                    "decidedAt": datetime.now(Dhaka).isoformat()},
-                   mask=["status", "autoRejected", "decidedAt"],
-                   precondition_ut=dep.get("_ut"))
-        except Exception as e:
-            log(f"deposit {dep['id']} auto-reject skipped (already decided?): {e}")
-            continue
-        log(f"deposit {dep['id']} AUTO-REJECTED after {UNMATCHED_HOLD_HOURS}h unmatched "
-            f"txn={dep.get('txn')} user={dep.get('uid')}")
-        notify_group(f"❌ ডেভেলপার স্টোর: ডিপোজিট অটো বাতিল হয়েছে (সময় শেষ)\n"
-                     f"💰 পরিমাণ: ৳{dep.get('amount')} · {METHOD_NAMES.get(dep.get('method'), dep.get('method') or '')}\n"
-                     f"🧾 TrxID: {dep.get('txn')}\n"
-                     f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
-                     f"⏰ {UNMATCHED_HOLD_HOURS} ঘণ্টা অপেক্ষার পরও SMS-এর সাথে মিল পাওয়া যায়নি, তাই বাতিল। "
-                     f"একই TrxID আবার জমা দিলে সেটাও বাতিল হবে; টাকা সত্যিই "
-                     f"এসে থাকলে অ্যাডমিন নিজে দেখে সিদ্ধান্ত নিন।")
+    """DISABLED by owner rule (2026-12-20 15:34): SMS match -> auto
+    approve; SMS no match -> admin rejects MANUALLY by hand only.
+    Unmatched deposits are NEVER auto-rejected, at any age -- they stay
+    pending indefinitely until an exact SMS match approves them or the
+    admin rejects them in the panel. (Duplicate TrxID second submits
+    are still cancelled immediately in match_deposits, per owner's
+    earlier order.) Kept as a no-op so deposit_cycle stays unchanged.
+    settings.autoRejectMinutes is now ignored."""
+    return
 
 def notify_manual_approvals():
     """Manual approvals happen in the web admin panel (Firestore only), so
@@ -1258,8 +1201,9 @@ def ensure_voice_intro():
         log("voice intro error:\n" + traceback.format_exc())
 
 def deposit_cycle():
-    """The money path, run every ~15s: sync SMS, approve exact matches,
-    then auto-reject expired unmatched. Nothing heavy may block this."""
+    """The money path, run every ~15s: sync SMS, approve exact matches.
+    Unmatched stay pending for manual admin reject (never auto-reject).
+    Nothing heavy may block this."""
     started = time.time()
     sell = read_sell()
     global _dep_settings_cache
@@ -1510,5 +1454,5 @@ if __name__ == "__main__":
                 except Exception:
                     log("full cycle error:\n" + traceback.format_exc())
             # ~15s between deposit checks: exact-match approval lands
-            # well inside the minute; unmatched deposits wait up to 24h.
+            # well inside the minute; unmatched stay pending (manual reject only).
             time.sleep(max(3, 15 - (time.time() - started)))

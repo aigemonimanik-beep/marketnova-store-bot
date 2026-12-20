@@ -307,15 +307,55 @@ def notify_hosted_orders():
 # claimed/decrypted here and sent to the buyer via @MarketNovaOfficialBot.
 DEVSTORE_TG_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)),"telegram.py")
 
+def _wrap_key():
+    tok=os.environ.get("BOT_TOKEN","").strip()
+    if not tok:
+        return None
+    return hashlib.sha256(("stock-key-wrap-v1:"+tok).encode()).digest()
+
+def _decrypt_stock_key_enc(blob):
+    # STOCK_KEY_ENC = stock key encrypted with a key derived from BOT_TOKEN
+    # (already a GitHub secret). Blob alone, without BOT_TOKEN, is useless.
+    wk=_wrap_key()
+    if not wk or not str(blob).startswith("enc-key1:"):
+        return None
+    try:
+        _, nonce_b64, tag, cipher_b64 = str(blob).split(":", 3)
+        nonce=base64.b64decode(nonce_b64); cipher=base64.b64decode(cipher_b64)
+        expect=base64.b64encode(
+            hmac.new(wk, nonce+cipher, hashlib.sha256).digest()[:16]).decode()
+        if not hmac.compare_digest(expect, tag):
+            return None
+        return _xor_stream(wk, nonce, cipher)
+    except Exception:
+        return None
+
+def _normalize_stock_key_value(value):
+    # Accept either the raw stock key or the whole secret admin link.
+    # Admin links carry the key in the fragment: ...#k=<key>
+    v=str(value or "").strip().strip('"').strip("'").strip()
+    if "#k=" in v:
+        v=v.split("#k=", 1)[1]
+    # Drop anything after the key (extra fragment/query params or whitespace).
+    for sep in ("&", "#", "?", " ", "\t", "\r", "\n"):
+        if sep in v:
+            v=v.split(sep, 1)[0]
+    return v.strip().strip('"').strip("'").strip()
+
 def stock_key():
-    env=os.environ.get("STOCK_KEY","").strip()
+    env=_normalize_stock_key_value(os.environ.get("STOCK_KEY",""))
     if env:
         try: return base64.b64decode(env)
         except Exception: pass
+    enc=os.environ.get("STOCK_KEY_ENC","").strip()
+    if enc:
+        k=_decrypt_stock_key_enc(enc)
+        if k:
+            return k
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "stock-key.txt"), encoding="utf-8") as fh:
-            return base64.b64decode(fh.read().strip())
+            return base64.b64decode(_normalize_stock_key_value(fh.read()))
     except Exception:
         return None
 

@@ -24,7 +24,7 @@
 |---|---|
 | `BOT_TOKEN` | @MarketNovaOfficialBot-এর টোকেন (BotFather থেকে) |
 | `SUPABASE_ANON_KEY` | Supabase publishable/anon key |
-| `STOCK_KEY` | স্টক ডিক্রিপ্ট কী (stock-key.txt-এর ভিতরের লেখা) |
+| `STOCK_KEY` | স্টক ডিক্রিপ্ট কী — অথবা পুরো গোপন অ্যাডমিন লিংকটাই বসালেও চলবে (`#k=`-এর পরের অংশ নিজে নিজে নেওয়া হবে) |
 | `ADMIN_TG_ID` | মালিকের Telegram ID |
 | `SELL_ADMIN_ID` | সেল বট অ্যাডমিন ID |
 | `NOTIFY_GROUP_ID` | পেমেন্ট/নোটিফিকেশন গ্রুপ ID |

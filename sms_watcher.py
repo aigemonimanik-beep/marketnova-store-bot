@@ -839,7 +839,8 @@ def deliver_sell_order(order, items, file_part=None):
         except Exception as e:
             log(f"botSentParts save failed {order.get('id')}: {e}")
     _mark_async("devstore_orders", order["id"],
-                {"botSent": True, "resendRequested": False, "botSentParts": 0})
+                {"botSent": True, "resendRequested": False, "botSentParts": 0,
+                 "deliveryError": ""})
     return True
 
 def claim_stock_pieces(product_id, qty):
@@ -899,10 +900,38 @@ def _restore_plan_stock(order, qty):
     except Exception:
         log("plan stock restore error:\n" + traceback.format_exc())
 
+def _delivery_candidates(orders):
+    """Delivered sell orders still owed a bot-inbox send, ANY age.
+    botSent=True (and no resend request) is never selected again."""
+    out=[]
+    for o in orders or []:
+        if o.get("kind")!="sell" or o.get("status")!="delivered":
+            continue
+        if o.get("botSent") and not o.get("resendRequested"):
+            continue
+        if not (o.get("deliveryItemsEnc") or o.get("deliveryFileId")):
+            continue
+        out.append(o)
+    return out
+
+def _mark_delivery_error(order, err):
+    # Visible failure reason on the order (no piece contents), written
+    # only when it changes so updated_at does not churn every scan.
+    if order.get("deliveryError")==err:
+        return
+    try:
+        fs_put("devstore_orders", order["id"],
+               {"deliveryError": err,
+                "deliveryErrorAt": datetime.now(Dhaka).isoformat()},
+               mask=["deliveryError","deliveryErrorAt"])
+        order["deliveryError"]=err
+    except Exception as e:
+        log(f"deliveryError mark failed {order.get('id')}: {e}")
+
 def process_sell_orders(orders=None):
     if orders is None:
         orders = fs_query("devstore_orders", [("kind", "sell")],
-                        ["kind","option","status","qty","productId","uid","price","title","userName","tgId","createdAt","botSent","deliveryFileId","deliveryItemsEnc","groupNotified","resendRequested","planIdx","planLabel","planStockUsed","deliveryFmt","unitPrice","planPrice","botSentParts"], limit=500)
+                        ["kind","option","status","qty","productId","uid","price","title","userName","tgId","createdAt","botSent","deliveryFileId","deliveryItemsEnc","groupNotified","resendRequested","planIdx","planLabel","planStockUsed","deliveryFmt","unitPrice","planPrice","botSentParts","deliveryError"], limit=500)
     for o in orders:
         if o.get("kind") != "sell":
             continue
@@ -971,10 +1000,16 @@ def process_sell_orders(orders=None):
                 and (not o.get("botSent") or o.get("resendRequested")):
             items = [decrypt_piece(x) for x in o["deliveryItemsEnc"]]
             if any(x is None for x in items):
-                log(f"sell order {o['id']} decrypt failed on send")
+                # Wrong/missing STOCK_KEY on this host: pieces exist but
+                # cannot be decrypted, so nothing can be sent. Mark it
+                # visibly instead of silently retrying forever.
+                log(f"sell order {o['id']} decrypt failed on send (stock key mismatch?)")
+                _mark_delivery_error(o, "decrypt_failed_stock_key")
                 continue
             if deliver_sell_order(o, items):
                 log(f"sell order {o['id']} sent to buyer inbox")
+            else:
+                _mark_delivery_error(o, "send_failed")
         # Notify owner group once for manual pending orders.
         if o.get("option") == "manual" and o.get("status") == "pending-delivery" \
                 and not o.get("groupNotified"):
@@ -1129,8 +1164,12 @@ def heartbeat():
     last = float(_state().get("last_beat") or 0)
     if time.time() - last < 120:  # every 2m
         return
+    _k = stock_key()
+    _fp = hashlib.sha256(_k).hexdigest()[:10] if _k else "none"
     fs_put("devstore_settings", "watcher",
-           {"lastBeat": datetime.now(Dhaka).isoformat()}, mask=["lastBeat"])
+           {"lastBeat": datetime.now(Dhaka).isoformat(),
+            "stockKeyFp": _fp},
+           mask=["lastBeat", "stockKeyFp"])
     st = _state(); st["last_beat"] = time.time(); _save_state(st)
 
 BACKUP_COLLECTIONS = (
@@ -1429,7 +1468,26 @@ def fast_delivery_loop():
     anything already waiting; full_cycle re-scans all every 5 min."""
     watermark = "1970-01-01T00:00:00+00:00"
     first = True
+    _last_resend_scan = 0
     while True:
+        # Age-independent resend scan (~45s): ANY delivered order with
+        # botSent=False is retried even if its updated_at is old and the
+        # watermark already passed it (2026-12-20 stuck deliveries).
+        if time.time() - _last_resend_scan >= 45:
+            _last_resend_scan = time.time()
+            try:
+                if _delivery_lock.acquire(timeout=20):
+                    try:
+                        _all = fs_query("devstore_orders",
+                            [("kind","sell"),("status","delivered")], None, limit=500)
+                        _cand = _delivery_candidates(_all)
+                        if _cand:
+                            log("resend scan: %d delivered unsent order(s)" % len(_cand))
+                            process_sell_orders(_cand)
+                    finally:
+                        _delivery_lock.release()
+            except Exception:
+                log("resend scan error: " + str(sys.exc_info()[1])[:200])
         started = time.time()
         try:
             rows = fs_recent_full("devstore_orders", watermark, limit=100)

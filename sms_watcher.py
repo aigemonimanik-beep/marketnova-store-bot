@@ -795,8 +795,7 @@ def _mark_async(col, doc_id, fields):
 
 def deliver_sell_order(order, items, file_part=None):
     """items: plaintext rows. Send header + each piece as its own
-    one-tap-copy <code> block, split under Telegram's limit. Sheet
-    choice ALSO gets the file, but copyable text always arrives.
+    one-tap-copy <code> block, split under Telegram's limit. Buyer format is exclusive: sheet=file only, text=copy boxes only.
     file_part=(filename, content, mime) appends the file as last part.
     Progress (botSentParts) is saved after each part so a retry never
     re-sends parts the buyer already got."""
@@ -815,7 +814,15 @@ def deliver_sell_order(order, items, file_part=None):
         rows = [str(x).split("\t") for x in items]
         file_part = ("order-accounts.xlsx", make_xlsx(rows),
                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    msgs = build_delivery_messages(order, items) if items else []
+    # Buyer chose ONE format: sheet = file only, text = copy boxes only.
+    # Empty fmt (manual orders, no card shown) keeps both.
+    if order.get("deliveryFmt") == "sheet" and file_part:
+        msgs = []
+    elif order.get("deliveryFmt") == "text":
+        file_part = None
+        msgs = build_delivery_messages(order, items) if items else []
+    else:
+        msgs = build_delivery_messages(order, items) if items else []
     total_parts = len(msgs) + (1 if file_part else 0)
     done = int(order.get("botSentParts") or 0)
     if done >= total_parts and total_parts:

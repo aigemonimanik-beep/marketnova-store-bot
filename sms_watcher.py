@@ -274,7 +274,7 @@ def match_deposits(sell, settings=None, pending=None):
             continue
         amount_ok = (sms.get("amount") is not None
                      and abs(float(sms["amount"]) - float(dep.get("amount") or 0)) < 0.01)
-        method_ok = (not sms.get("method")) or sms.get("method") == dep.get("method")
+        method_ok = sms.get("method") == dep.get("method")  # exact method, empty never passes
         suspicious_reason = None
         if not amount_ok:
             suspicious_reason = f"amount mismatch SMS={sms.get('amount')} user={dep.get('amount')}"

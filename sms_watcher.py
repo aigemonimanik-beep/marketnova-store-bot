@@ -1319,8 +1319,22 @@ def _sheet_sync_claimed(prod, link, fetch):
         prov = {h: min(c, stock_counter.get(h, 0))
                 for h, c in sheet_counter0.items()
                 if min(c, stock_counter.get(h, 0)) > 0}
+        # Cap exclusion to sheet pieces ABSENT from stock. A piece the
+        # owner has (re-)added to stock is available even if an identical
+        # piece was delivered before (2026-12-21: same 37-piece sheet
+        # re-imported, 10 sold, first sync then wiped the remaining 27
+        # because all 37 matched old delivered orders). Absent pieces
+        # (incl. sales after import, before first sync) stay excluded.
+        capped = {}
         for h, c in _baseline_sold_hashes(pid).items():
-            sold[h] = max(int(sold.get(h) or 0), c)
+            cap = max(0, sheet_counter0.get(h, 0) - prov.get(h, 0))
+            if min(int(c or 0), cap) > 0:
+                capped[h] = min(int(c or 0), cap)
+        for h, c in sold.items():  # sales recorded before first sync
+            cap = max(0, sheet_counter0.get(h, 0) - prov.get(h, 0))
+            if min(int(c or 0), cap) > capped.get(h, 0):
+                capped[h] = min(int(c or 0), cap)
+        sold = capped
     # Crash recovery: additions inserted last time but final state not
     # written -> tagged chunks prove they landed; count as provenance.
     pending_add = st.get("pendingAdd") or {}

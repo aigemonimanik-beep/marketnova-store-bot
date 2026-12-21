@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fsutil import (fs_get, fs_list, fs_put, fs_delete, change_balance,
                     fs_get_fields, fs_list_fields, fs_query, fs_put_known, fs_recent, fs_latest_ut, fs_get_many, fs_recent_full)
 
-SELL_DATA = "/home/hatch/workspace/telegram-bot-live/data.json"
+SELL_DATA = os.environ.get("SELL_DATA", "/home/hatch/workspace/telegram-bot-live/data.json")
 ADMIN_ID = "7570899892"
 ADMIN_TG_ID = "7169508726"  # owner admin inbox (2026-12-20)
 # Owner's existing sell-bot admin group/private payment channel: the same
@@ -74,9 +74,27 @@ def approved_text(dep, auto):
             + ("\n🤖 অটোমেটিক (SMS-এর সাথে মিলে গেছে)" if auto
                else "\n✋ ম্যানুয়ালি অ্যাপ্রুভ করা হয়েছে"))
 
+_sell_missing_logged = False
 def read_sell():
-    with open(SELL_DATA, encoding="utf-8") as fh:
-        return json.load(fh)
+    """GitHub-safe: sell-bot data.json exists only on the owner's local
+    host. On GitHub Actions it is absent -- return {} so deposit
+    matching still runs from devstore_sms (synced locally by
+    sms_sync_only) instead of crashing the whole deposit cycle.
+    Cross-shop sell-bot TrxID claims arrive via devstore_sms
+    usedByDepositId='sell-bot' marking, so no guard is lost."""
+    global _sell_missing_logged
+    try:
+        with open(SELL_DATA, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, NotADirectoryError):
+        if not _sell_missing_logged:
+            _sell_missing_logged = True
+            log("sell data.json not on this host (GitHub) -- matching from devstore_sms only")
+        return {}
+    except Exception as e:
+        log(f"read_sell error (treating as empty): {e}")
+        return {}
 
 def sync_sms(sell):
     """Copy sell-bot sms_records into devstore_sms (keyed by TXN upper).
@@ -88,6 +106,8 @@ def sync_sms(sell):
     2026-12-20 fast path: records at/before the watermark are never
     re-read or re-checked (they can never credit), and existence is a
     direct doc get instead of listing the whole SMS collection."""
+    if not sell:
+        return 0  # GitHub host: local sms_sync_only owns SMS sync
     state = fs_get_fields("devstore_settings", "watcher",
                           ["smsWatermark"], fresh=True) or {}
     watermark = state.get("smsWatermark")

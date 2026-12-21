@@ -848,6 +848,18 @@ def deliver_sell_order(order, items, file_part=None):
                  "deliveryError": ""})
     return True
 
+_catalog_pub_timer=[None]
+def _schedule_catalog_publish():
+    """Debounced catalog republish after stock changes, so the user app
+    (which reads the catalog snapshot) never shows pre-sale stock."""
+    try:
+        if _catalog_pub_timer[0]:
+            _catalog_pub_timer[0].cancel()
+        t=threading.Timer(2.0, lambda: publish_catalog(force=True))
+        t.daemon=True; t.start(); _catalog_pub_timer[0]=t
+    except Exception:
+        pass
+
 def recount_stock(product_id):
     """stockCount := actual remaining pieces (serial stock, sell-bot style).
     Blind +/- increments drifted (845 pieces showed 1690); recount cannot."""
@@ -857,6 +869,7 @@ def recount_stock(product_id):
         n = sum(len(c.get("pieces") or []) for c in chunks)
         fs_put("devstore_sellproducts", product_id, {"stockCount": n},
                mask=["stockCount"])
+        _schedule_catalog_publish()
         return n
     except Exception as e:
         log(f"stock recount failed {product_id}: {e}")
@@ -891,8 +904,9 @@ def claim_stock_pieces(product_id, qty):
         if not progressed:
             break
     if taken:
-        threading.Thread(target=recount_stock, args=(product_id,),
-                         daemon=True).start()
+        # Synchronous recount: async thread left stockCount/display stale
+        # after delivery (37 shown after 5+1 sold, 2026-12-21).
+        recount_stock(product_id)
     return taken
 
 def _restore_plan_stock(order, qty):
@@ -1402,13 +1416,13 @@ def backup(force=False, channel=False):
         log("backup error:\n" + traceback.format_exc())
         return False
 
-def publish_catalog():
+def publish_catalog(force=False):
     """One snapshot doc (chunked) holding settings+cats+products+payments+
     sell cats/products, so a user opening the app reads ~2 docs instead
     of ~25. That is what lets many more users run on the free quota.
     Admin saves also publish from the panel; this catches stock changes
     from purchases. Buy flow still re-reads the live product doc."""
-    if not _due("last_catalog_publish", 3600, initial=0):
+    if not force and not _due("last_catalog_publish", 3600, initial=0):
         return
     try:
         def clean(docs):

@@ -24,17 +24,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fsutil import (fs_get, fs_list, fs_put, fs_delete, change_balance,
                     fs_get_fields, fs_list_fields, fs_query, fs_put_known, fs_recent, fs_latest_ut, fs_get_many, fs_recent_full)
 
-SELL_DATA = os.environ.get("SELL_DATA_PATH","/home/hatch/workspace/telegram-bot-live/data.json")
-ADMIN_ID = os.environ.get("SELL_ADMIN_ID","")
-ADMIN_TG_ID = os.environ.get("ADMIN_TG_ID","")
+SELL_DATA = "/home/hatch/workspace/telegram-bot-live/data.json"
+ADMIN_ID = "7570899892"
+ADMIN_TG_ID = "7169508726"  # owner admin inbox (2026-12-20)
 # Owner's existing sell-bot admin group/private payment channel: the same
 # place sell-bot deposit audit notifications and PAYMENT_SMS posts arrive.
 # Owner asked (2026-12-18) approved-deposit notifications go THERE, not
 # only to him personally. No new bot wanted; link only.
-NOTIFY_GROUP_ID = os.environ.get("NOTIFY_GROUP_ID","")
+NOTIFY_GROUP_ID = "-1005949609069"
 METHOD_NAMES = {"bkash": "বিকাশ", "nagad": "নগদ", "rocket": "রকেট",
                 "binance": "Binance"}
-TG_HELPER = os.environ.get("SELL_TG_HELPER","/home/hatch/workspace/custom-connectors/custom.telegram/bin/telegram.py")
+TG_HELPER = "/home/hatch/workspace/custom-connectors/custom.telegram/bin/telegram.py"
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "watcher.log")
 Dhaka = timezone(timedelta(hours=6))
 
@@ -48,24 +48,21 @@ def log(msg):
         pass
 
 def notify_group(text):
-    sell_token=os.environ.get("SELL_BOT_TOKEN","").strip()
-    if sell_token:
-        try:
-            import requests as _rq
-            r=_rq.post(f"https://api.telegram.org/bot{sell_token}/sendMessage",
-                       json={"chat_id":int(NOTIFY_GROUP_ID),"text":text},timeout=30)
-            return bool(r.json().get("ok"))
-        except Exception as e:
-            log(f"group notify error: {e}"); return False
-    if not os.path.exists(TG_HELPER):
-        return False
+    """Send to the owner's sell-bot admin group. Returns True on API ok."""
     try:
-        r=subprocess.run(["python3",TG_HELPER,"sendMessage",NOTIFY_GROUP_ID,text],
-                         timeout=30,capture_output=True,text=True)
-        out=r.stdout or ""
-        return ('"message_id"' in out or '"ok": true' in out or '"ok":true' in out)
+        r = subprocess.run(["python3", TG_HELPER, "sendMessage",
+                            NOTIFY_GROUP_ID, text],
+                           timeout=30, capture_output=True, text=True)
+        out = r.stdout or ""
+        # Helper prints the Bot API result object (message_id...) on success.
+        ok = ('"message_id"' in out or '"ok": true' in out
+              or '"ok":true' in out)
+        if not ok:
+            log(f"group notify FAILED rc={r.returncode} out={(r.stdout or '')[:200]} err={(r.stderr or '')[:200]}")
+        return ok
     except Exception as e:
-        log(f"group notify error: {e}"); return False
+        log(f"group notify error: {e}")
+        return False
 
 def approved_text(dep, auto):
     method = METHOD_NAMES.get(dep.get("method"), dep.get("method") or "")
@@ -78,11 +75,8 @@ def approved_text(dep, auto):
                else "\n✋ ম্যানুয়ালি অ্যাপ্রুভ করা হয়েছে"))
 
 def read_sell():
-    try:
-        with open(SELL_DATA, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
-        return {"sms_records": [], "deposits": []}  # GitHub: SMS sync local-only
+    with open(SELL_DATA, encoding="utf-8") as fh:
+        return json.load(fh)
 
 def sync_sms(sell):
     """Copy sell-bot sms_records into devstore_sms (keyed by TXN upper).
@@ -170,6 +164,31 @@ def pending_deposits():
 
 _dup_checked_ids = set()
 
+def _maybe_bad_alert(dep, reason):
+    """Repeated fake/wrong deposit alert to admin (2026-12-21): count
+    this user's duplicate/suspicious deposits; at 3,6,9... notify
+    admin inbox once (CAS flag on this deposit)."""
+    try:
+        uid = dep.get("uid")
+        if not uid:
+            return
+        rows = fs_query("devstore_deposits", [("uid", uid)],
+                        ["status", "duplicateRejected", "suspicious"], limit=200)
+        bad = sum(1 for r in rows if r.get("duplicateRejected") or r.get("suspicious"))
+        if bad < 3 or bad % 3 != 0:
+            return
+        # claim once: only the host that stamps badAlertCount sends
+        fs_put("devstore_deposits", dep["id"], {"badAlertCount": bad},
+               mask=["badAlertCount"], precondition_ut=dep.get("_ut"))
+        queue_bot_msg(f"🚨 বারবার ভুল/ভুয়া ডিপোজিট! (MarketNova Store)\n"
+                      f"👤 {dep.get('userName') or uid} 🆔 {uid}\n"
+                      f"মোট ভুল চেষ্টা: {bad} বার\nশেষ কারণ: {reason}\n"
+                      f"🧾 TrxID: {dep.get('txn')}\nসাবধান থাকুন ভাই।")
+        log(f"bad-deposit alert user={uid} count={bad}")
+    except Exception as e:
+        log(f"bad-deposit alert skipped: {e}")
+
+
 def _cancel_duplicate(dep, reason):
     """Second submit of a TrxID: cancel now, never confirm, never leave
     pending where a manual approve could still credit it. CAS claim so
@@ -194,6 +213,7 @@ def _cancel_duplicate(dep, reason):
                  f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
                  f"একই TrxID দুইবার জমা দেওয়া হয়েছে, তাই দ্বিতীয়টা বাতিল। "
                  f"এটা কনফার্ম হবে না।")
+    _maybe_bad_alert(dep, reason)
     return True
 
 def _prior_duplicate(dep, txn_up):
@@ -294,6 +314,7 @@ def match_deposits(sell, settings=None, pending=None):
                              f"🧾 TrxID: {dep.get('txn')}\n"
                              f"👤 ইউজার: {dep.get('userName') or dep.get('uid')}\n"
                              f"কারণ: {suspicious_reason}\nঅ্যাডমিন প্যানেলে দেখে অ্যাপ্রুভ/রিজেক্ট করুন।")
+                _maybe_bad_alert(dep, suspicious_reason)
             still.append(dep)
             continue
         sms_now = fs_get_fields("devstore_sms", txn_up,
@@ -452,57 +473,13 @@ def notify_hosted_orders():
 # lives only in stock-key.txt here and in the secret admin page. Public
 # Firestore reads therefore reveal only ciphertext + counts. Delivery is
 # claimed/decrypted here and sent to the buyer via @MarketNovaOfficialBot.
-DEVSTORE_TG_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)),"telegram.py")
-
-def _wrap_key():
-    tok=os.environ.get("BOT_TOKEN","").strip()
-    if not tok:
-        return None
-    return hashlib.sha256(("stock-key-wrap-v1:"+tok).encode()).digest()
-
-def _decrypt_stock_key_enc(blob):
-    # STOCK_KEY_ENC = stock key encrypted with a key derived from BOT_TOKEN
-    # (already a GitHub secret). Blob alone, without BOT_TOKEN, is useless.
-    wk=_wrap_key()
-    if not wk or not str(blob).startswith("enc-key1:"):
-        return None
-    try:
-        _, nonce_b64, tag, cipher_b64 = str(blob).split(":", 3)
-        nonce=base64.b64decode(nonce_b64); cipher=base64.b64decode(cipher_b64)
-        expect=base64.b64encode(
-            hmac.new(wk, nonce+cipher, hashlib.sha256).digest()[:16]).decode()
-        if not hmac.compare_digest(expect, tag):
-            return None
-        return _xor_stream(wk, nonce, cipher)
-    except Exception:
-        return None
-
-def _normalize_stock_key_value(value):
-    # Accept either the raw stock key or the whole secret admin link.
-    # Admin links carry the key in the fragment: ...#k=<key>
-    v=str(value or "").strip().strip('"').strip("'").strip()
-    if "#k=" in v:
-        v=v.split("#k=", 1)[1]
-    # Drop anything after the key (extra fragment/query params or whitespace).
-    for sep in ("&", "#", "?", " ", "\t", "\r", "\n"):
-        if sep in v:
-            v=v.split(sep, 1)[0]
-    return v.strip().strip('"').strip("'").strip()
+DEVSTORE_TG_HELPER = "/home/hatch/workspace/custom-connectors/custom.telegram-devstore/bin/telegram.py"
 
 def stock_key():
-    env=_normalize_stock_key_value(os.environ.get("STOCK_KEY",""))
-    if env:
-        try: return base64.b64decode(env)
-        except Exception: pass
-    enc=os.environ.get("STOCK_KEY_ENC","").strip()
-    if enc:
-        k=_decrypt_stock_key_enc(enc)
-        if k:
-            return k
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "stock-key.txt"), encoding="utf-8") as fh:
-            return base64.b64decode(_normalize_stock_key_value(fh.read()))
+            return base64.b64decode(fh.read().strip())
     except Exception:
         return None
 
@@ -518,10 +495,8 @@ def _xor_stream(key, nonce, data):
 
 def decrypt_piece(enc):
     key = stock_key()
-    if not str(enc).startswith("enc1:"):
+    if not key or not str(enc).startswith("enc1:"):
         return str(enc)
-    if not key:
-        return None
     try:
         _, nonce_b64, tag, cipher_b64 = str(enc).split(":", 3)
         nonce = base64.b64decode(nonce_b64); cipher = base64.b64decode(cipher_b64)
@@ -581,13 +556,9 @@ _TG_TLS = threading.local()
 _TG_SURROGATE = [None]
 def _tg_surrogate():
     if _TG_SURROGATE[0] is None:
-        env=os.environ.get("BOT_TOKEN","").strip()
-        if env:
-            _TG_SURROGATE[0]=env
-        else:
-            sys.path.insert(0,"/opt/muse/skills/custom-connector-setup/bin")
-            from dynamic_credentials import dynamic_credential_entry
-            _TG_SURROGATE[0]=dynamic_credential_entry("custom.telegram-devstore")["surrogate"]
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import dynamic_credential_entry
+        _TG_SURROGATE[0] = dynamic_credential_entry("custom.telegram-devstore")["surrogate"]
     return _TG_SURROGATE[0]
 def _tg_session():
     import requests as _rq
@@ -2334,7 +2305,7 @@ def fast_delivery_loop():
 
 # ---------- instant notifications (2026-12-20) ----------
 # New product/stock -> ALL users bot inbox. Upload/order/deposit/approve
-# -> ONLY admin bot inbox. Via devstore_messages queue,
+# -> ONLY admin (7169508726) bot inbox. Via devstore_messages queue,
 # bot queue_worker sends within ~0.25s poll.
 def queue_bot_msg(text, kind="direct", target=ADMIN_TG_ID):
     mid = "msg_" + uuid.uuid4().hex[:14]

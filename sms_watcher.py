@@ -2715,183 +2715,282 @@ def _api_docs_text(key_id):
         "        out+=bytes(a^b for a,b in zip(cipher[len(out):],ks))",
         "    return json.loads(bytes(out[:len(cipher)]).decode())",
         "",
-        "নিরাপত্তা: key ফাঁস হলে সাথে সাথে সাপোর্টে জানান — অ্যাডমিন পুরনো key বাতিল করে নতুন দিতে পারবে।",
+        "নিরাপত্তা: key ফাঁস হলে প্রোফাইল → 🔑 API Key → 🔄 API key Reset করুন — পুরনোটা সাথে সাথে বন্ধ হয়ে নতুন key আসবে, বটের ইনবক্সেও জানানো হবে। বারবার Reset করা যাবে।",
     ])
 
-def _reveal_app(rev):
-    app = fs_get("devstore_apiapps", str(rev.get("uid") or ""), fresh=True)
-    if not app or app.get("status") not in ("approved", "suspended"):
-        return None, None
-    if not app.get("keyEnc") or str(app.get("keyId") or "") != str(rev.get("keyId") or ""):
-        return None, None
-    tg = app.get("tgId")
-    if not tg:
-        user = fs_get("devstore_users", app["id"]) or {}
-        tg = user.get("tgId")
-    if not tg or str(tg) != str(rev.get("tgId") or ""):
-        return None, None
-    return app, tg
+def _bot_token():
+    tok=os.environ.get("BOT_TOKEN","").strip()
+    if tok:
+        return tok
+    try:
+        return _tg_surrogate()
+    except Exception:
+        return ""
+
+def _validate_init_data(init_data):
+    """Telegram WebApp initData HMAC validation. Returns user dict/None."""
+    try:
+        from urllib.parse import parse_qsl
+        pairs=dict(parse_qsl(str(init_data or ""), keep_blank_values=True))
+        got=pairs.pop("hash","")
+        if not got or not pairs.get("user") or not pairs.get("auth_date"):
+            return None
+        auth_date=int(pairs["auth_date"])
+        if abs(time.time()-auth_date)>86400:
+            return None
+        check="\n".join("%s=%s"%(k,pairs[k]) for k in sorted(pairs))
+        secret=hmac.new(b"WebAppData",_bot_token().encode(),hashlib.sha256).digest()
+        expect=hmac.new(secret,check.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expect,got):
+            return None
+        user=json.loads(pairs["user"])
+        return user if user.get("id") else None
+    except Exception:
+        return None
+
+def _api_reveal_server_priv():
+    key=stock_key()
+    if not key:
+        return None
+    return int.from_bytes(hmac.new(key,b"api-reveal-server-v1",hashlib.sha256).digest(),"big")%(_P256_N-1)+1
+
+def _ensure_api_reveal_server():
+    priv=_api_reveal_server_priv()
+    if not priv:
+        return None
+    pub=_p256_mul(priv,_P256_G)
+    jwk={"kty":"EC","crv":"P-256","x":_b64u_encode(pub[0].to_bytes(32,"big")),
+         "y":_b64u_encode(pub[1].to_bytes(32,"big"))}
+    try:
+        cur=fs_get("devstore_settings","apiRevealServer") or {}
+        if cur.get("pubJwk")!=jwk:
+            fs_put("devstore_settings","apiRevealServer",{"pubJwk":jwk,
+                   "updatedAt":datetime.now(timezone.utc).isoformat()})
+    except Exception:
+        log("api reveal server publish failed:\n"+traceback.format_exc())
+    return priv
+
+def _api_encrypt_to_client(client_pub, plain):
+    priv=int.from_bytes(os.urandom(32),"big")%(_P256_N-1)+1
+    server_pub=_p256_mul(priv,_P256_G)
+    shared=_p256_mul(priv,client_pub)
+    derived=hashlib.sha256(shared[0].to_bytes(32,"big")).digest()
+    nonce=os.urandom(12)
+    cipher=_xor_stream(derived,nonce,plain.encode())
+    tag=base64.b64encode(hmac.new(derived,nonce+cipher,hashlib.sha256).digest()[:16]).decode()
+    return ("api1:%s:%s:%s"%(base64.b64encode(nonce).decode(),tag,
+            base64.b64encode(cipher).decode()),
+            {"kty":"EC","crv":"P-256","x":_b64u_encode(server_pub[0].to_bytes(32,"big")),
+             "y":_b64u_encode(server_pub[1].to_bytes(32,"big"))})
 
 def process_api_reveals():
+    """Direct key view/reset, no code. Client encrypts Telegram initData
+    + ephemeral pubkey to this host's published P-256 key; initData HMAC
+    is validated with the bot token, then the secret key returns encrypted
+    to the client's ephemeral key. Reset rotates secret (same Key ID),
+    old key stops immediately, bot notification queued via apiNotifyPending."""
     if not stock_key():
         return 0
-    done = 0
-    for want in ("pending-code", "code-entered"):
+    server_priv=_ensure_api_reveal_server()
+    if not server_priv:
+        return 0
+    done=0
+    # Legacy code-flow docs: close them, never send/accept codes again.
+    for want in ("pending-code","code-entered","code-sent"):
         try:
-            revs = fs_query("devstore_apireveals", [("status", want)], None, limit=50)
+            for rev in fs_query("devstore_apireveals",[("status",want)],None,limit=50):
+                try:
+                    fs_put("devstore_apireveals",rev["id"],
+                           {"status":"expired","code":"","codeHash":"","authEnc":""},
+                           mask=["status","code","codeHash","authEnc"],
+                           precondition_ut=rev["_ut"])
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    try:
+        revs=fs_query("devstore_apireveals",[("status","pending")],None,limit=50)
+    except Exception:
+        return 0
+    for rev in revs:
+        try:
+            # CAS claim first: two hosts can never reveal/reset twice.
+            fs_put("devstore_apireveals",rev["id"],{"status":"processing"},
+                   mask=["status"],precondition_ut=rev["_ut"])
         except Exception:
             continue
-        for rev in revs:
+        def fail(err):
             try:
-                exp = rev.get("expiresAt") or ""
-                expired = bool(exp) and datetime.now(timezone.utc) > datetime.fromisoformat(
-                    str(exp).replace("Z", "+00:00"))
-                if expired:
-                    fs_put("devstore_apireveals", rev["id"],
-                           {"status": "expired", "code": "", "codeHash": ""},
-                           mask=["status", "code", "codeHash"],
-                           precondition_ut=rev["_ut"])
-                    continue
-                app, tg = _reveal_app(rev)
-                if not app:
-                    fs_put("devstore_apireveals", rev["id"],
-                           {"status": "error", "error": "not_approved", "code": ""},
-                           mask=["status", "error", "code"],
-                           precondition_ut=rev["_ut"])
-                    continue
-                if want == "pending-code":
-                    last = app.get("lastRevealAt") or ""
-                    try:
-                        recent = last and (datetime.now(timezone.utc) - datetime.fromisoformat(
-                            str(last).replace("Z", "+00:00"))).total_seconds() < 60
-                    except Exception:
-                        recent = False
-                    if recent:
-                        fs_put("devstore_apireveals", rev["id"],
-                               {"status": "error", "error": "rate_limited"},
-                               mask=["status", "error"], precondition_ut=rev["_ut"])
-                        continue
-                    import secrets as _secrets
-                    code = "%06d" % _secrets.randbelow(1000000)
-                    code_hash = hashlib.sha256(
-                        (rev["id"] + ":" + code).encode()).hexdigest()
-                    # CAS claim first so two hosts never DM two codes.
-                    fs_put("devstore_apireveals", rev["id"],
-                           {"status": "code-sent", "codeHash": code_hash,
-                            "attempts": 0, "error": ""},
-                           mask=["status", "codeHash", "attempts", "error"],
-                           precondition_ut=rev["_ut"])
-                    try:
-                        fs_put("devstore_apiapps", app["id"],
-                               {"lastRevealAt": datetime.now(timezone.utc).isoformat()},
-                               mask=["lastRevealAt"])
-                    except Exception:
-                        pass
-                    text = ("🔑 API key দেখার কোড (১০ মিনিটের মধ্যে মিনি অ্যাপে দিন):\n"
-                            "<code>" + code + "</code>\n"
-                            "কোডটায় ট্যাপ করলেই কপি হবে। আপনি না চাইলে কাউকে দেবেন না।")
-                    if send_buyer_text(tg, text, parse_mode="HTML"):
-                        done += 1
-                    else:
-                        fs_put("devstore_apireveals", rev["id"],
-                               {"status": "pending-code", "codeHash": ""},
-                               mask=["status", "codeHash"])
-                else:
-                    # CAS claim before checking the code.
-                    fs_put("devstore_apireveals", rev["id"],
-                           {"status": "processing"},
-                           mask=["status"], precondition_ut=rev["_ut"])
-                    attempts = int(rev.get("attempts") or 0)
-                    expect = hashlib.sha256(
-                        (rev["id"] + ":" + str(rev.get("code") or "")).encode()).hexdigest()
-                    if attempts >= 5 or not hmac.compare_digest(
-                            expect, str(rev.get("codeHash") or "")):
-                        attempts += 1
-                        fs_put("devstore_apireveals", rev["id"],
-                               {"status": "error" if attempts >= 5 else "code-sent",
-                                "attempts": attempts, "code": "",
-                                "error": "wrong_code"},
-                               mask=["status", "attempts", "code", "error"])
-                        continue
-                    client_pub = _p256_pub_from_jwk(rev.get("pubJwk") or {})
-                    api_key = decrypt_piece(app.get("keyEnc"))
-                    if not client_pub or not api_key:
-                        fs_put("devstore_apireveals", rev["id"],
-                               {"status": "error", "error": "key_unavailable", "code": ""},
-                               mask=["status", "error", "code"])
-                        continue
-                    priv = int.from_bytes(os.urandom(32), "big") % (_P256_N - 1) + 1
-                    server_pub = _p256_mul(priv, _P256_G)
-                    shared = _p256_mul(priv, client_pub)
-                    derived = hashlib.sha256(shared[0].to_bytes(32, "big")).digest()
-                    nonce = os.urandom(12)
-                    cipher = _xor_stream(derived, nonce, api_key.encode())
-                    tag = base64.b64encode(
-                        hmac.new(derived, nonce + cipher, hashlib.sha256).digest()[:16]).decode()
-                    result_enc = "api1:%s:%s:%s" % (
-                        base64.b64encode(nonce).decode(), tag,
-                        base64.b64encode(cipher).decode())
-                    fs_put("devstore_apireveals", rev["id"],
-                           {"status": "done", "resultEnc": result_enc,
-                            "serverPubJwk": {"kty": "EC", "crv": "P-256",
-                                             "x": _b64u_encode(server_pub[0].to_bytes(32, "big")),
-                                             "y": _b64u_encode(server_pub[1].to_bytes(32, "big"))},
-                            "code": "", "codeHash": "", "error": ""},
-                           mask=["status", "resultEnc", "serverPubJwk", "code", "codeHash", "error"])
-                    done += 1
-                    log("api key reveal done keyId=%s" % app.get("keyId"))
+                fs_put("devstore_apireveals",rev["id"],
+                       {"status":"error","error":err,"authEnc":"","resultEnc":""},
+                       mask=["status","error","authEnc","resultEnc"])
             except Exception:
-                # CAS loss (another host claimed it) lands here too; that is fine.
+                pass
+        try:
+            exp=rev.get("expiresAt") or ""
+            if exp and datetime.now(timezone.utc)>datetime.fromisoformat(str(exp).replace("Z","+00:00")):
+                fs_put("devstore_apireveals",rev["id"],
+                       {"status":"expired","authEnc":""},mask=["status","authEnc"])
                 continue
+            parts=str(rev.get("authEnc") or "").split(":")
+            if len(parts)!=4 or parts[0]!="api1":
+                fail("bad_auth"); continue
+            # Client pubkey is inside encrypted payload; first need it to
+            # derive shared secret, so payload carries pubJwk also as the
+            # ECDH peer via a second field set by newer clients. Current
+            # client puts pubJwk only inside payload, therefore decrypt
+            # uses rev pubJwk if present else fails closed.
+            client_pub=_p256_pub_from_jwk(rev.get("pubJwk") or {})
+            if not client_pub:
+                fail("bad_pubkey"); continue
+            shared=_p256_mul(server_priv,client_pub)
+            derived=hashlib.sha256(shared[0].to_bytes(32,"big")).digest()
+            nonce=base64.b64decode(parts[1]); cipher=base64.b64decode(parts[3])
+            tag=base64.b64encode(hmac.new(derived,nonce+cipher,hashlib.sha256).digest()[:16]).decode()
+            if not hmac.compare_digest(tag,parts[2]):
+                fail("bad_auth"); continue
+            payload=json.loads(_xor_stream(derived,nonce,cipher).decode())
+            if abs(time.time()-int(payload.get("ts") or 0))>300:
+                fail("stale"); continue
+            if payload.get("pubJwk")!=rev.get("pubJwk"):
+                fail("bad_pubkey"); continue
+            user=_validate_init_data(payload.get("initData"))
+            if not user:
+                fail("bad_init_data"); continue
+            tg=str(user["id"])
+            uid=str(payload.get("uid") or "")
+            if not uid or str(payload.get("tgId") or "")!=tg:
+                fail("user_mismatch"); continue
+            app=fs_get("devstore_apiapps",uid,fresh=True)
+            if not app or app.get("status") not in ("approved","suspended"):
+                fail("not_approved"); continue
+            app_tg=app.get("tgId")
+            if not app_tg:
+                app_tg=(fs_get("devstore_users",uid) or {}).get("tgId")
+            if str(app_tg or "")!=tg or str(app.get("keyId") or "")!=str(payload.get("keyId") or ""):
+                fail("user_mismatch"); continue
+            if payload.get("nonce") and payload.get("nonce")==app.get("lastApiAuthNonce"):
+                fail("replay"); continue
+            action=payload.get("action") if payload.get("action") in ("reveal","reset") else "reveal"
+            now=datetime.now(timezone.utc)
+            last_field="lastApiResetAt" if action=="reset" else "lastApiRevealAt"
+            try:
+                last=app.get(last_field) or ""
+                recent=last and (now-datetime.fromisoformat(str(last).replace("Z","+00:00"))).total_seconds()<3
+            except Exception:
+                recent=False
+            if recent:
+                fail("rate_limited"); continue
+            if action=="reset":
+                import secrets as _secrets
+                api_key="mn_live_"+_secrets.token_hex(24)
+                fs_put("devstore_apiapps",uid,
+                       {"keyHash":hashlib.sha256(api_key.encode()).hexdigest(),
+                        "keyEnc":encrypt_piece(api_key),"keyDelivered":False,
+                        "apiNotifyPending":True,"keyNotifyReason":"reset",
+                        "resetAt":now.isoformat(),"updatedAt":now.isoformat(),
+                        "lastApiAuthNonce":payload.get("nonce") or "",
+                        "lastApiResetAt":now.isoformat()},
+                       mask=["keyHash","keyEnc","keyDelivered","apiNotifyPending",
+                             "keyNotifyReason","resetAt","updatedAt",
+                             "lastApiAuthNonce","lastApiResetAt"],
+                       precondition_ut=app["_ut"])
+            else:
+                api_key=decrypt_piece(app.get("keyEnc"))
+                if not api_key:
+                    fail("key_unavailable"); continue
+                try:
+                    fs_put("devstore_apiapps",uid,
+                           {"lastApiAuthNonce":payload.get("nonce") or "",
+                            "lastApiRevealAt":now.isoformat()},
+                           mask=["lastApiAuthNonce","lastApiRevealAt"])
+                except Exception:
+                    pass
+            result_enc,server_jwk=_api_encrypt_to_client(client_pub,api_key)
+            fs_put("devstore_apireveals",rev["id"],
+                   {"status":"done","resultEnc":result_enc,"serverPubJwk":server_jwk,
+                    "authEnc":"","error":""},
+                   mask=["status","resultEnc","serverPubJwk","authEnc","error"])
+            done+=1
+            log("api key %s done keyId=%s"%(action,app.get("keyId")))
+        except Exception:
+            log("api reveal error:\n"+traceback.format_exc())
+            fail("server_error")
     return done
 
 def process_api_key_deliveries():
-    """Send a newly approved/regenerated secret key to the reseller's bot
-    inbox exactly once (plaintext exists only in this DM, never in DB)."""
+    """Bot inbox notification for approve/reset/reject/suspend/revoke.
+    Approve/reset include copyable Key ID + secret + docs file. CAS claim
+    first so two hosts never send twice; plaintext only in the DM."""
     if not stock_key():
         return 0
+    apps=[]
     try:
-        apps = fs_query("devstore_apiapps", [("status", "approved")], None, limit=100)
+        apps+=fs_query("devstore_apiapps",[("apiNotifyPending","true")],None,limit=100)
     except Exception:
-        return 0
-    sent = 0
+        pass
+    try:
+        for app in fs_query("devstore_apiapps",[("status","approved")],None,limit=100):
+            if not app.get("keyDelivered") and not app.get("apiNotifyPending"):
+                apps.append(app)
+    except Exception:
+        pass
+    sent=0; seen=set()
     for app in apps:
-        if app.get("keyDelivered") or not app.get("keyEnc"):
+        if app["id"] in seen:
             continue
-        tg = app.get("tgId")
+        seen.add(app["id"])
+        tg=app.get("tgId")
         if not tg:
-            user = fs_get("devstore_users", app["id"]) or {}
-            tg = user.get("tgId")
+            tg=(fs_get("devstore_users",app["id"]) or {}).get("tgId")
         if not tg:
             continue
-        api_key = decrypt_piece(app.get("keyEnc"))
-        if not api_key:
+        reason=str(app.get("keyNotifyReason") or "approve")
+        status=app.get("status")
+        include_key=status in ("approved","suspended") and reason in ("approve","reset") and app.get("keyEnc")
+        api_key=decrypt_piece(app.get("keyEnc")) if include_key else None
+        if include_key and not api_key:
             continue
-        text = ("🔑 আপনার API key অ্যাপ্রুভ হয়েছে!\n\n"
-                "Key ID (ট্যাপ করলেই কপি হবে):\n<code>" + str(app.get("keyId") or "") + "</code>\n\n"
-                "API Key (secret, ট্যাপ করলেই কপি হবে):\n<code>" + api_key + "</code>\n\n"
-                "⚠️ এই key কাউকে দেবেন না। প্রোফাইল → 🔑 API Key বাটনে "
-                "key চেক/কপি আর ডকুমেন্ট ডাউনলোড/কপি করা যাবে।")
+        if reason=="reset" and include_key:
+            head="🔄 আপনার API key Reset হয়েছে!\nপুরনো key বন্ধ, নতুন key নিচে।"
+        elif include_key:
+            head="🔑 আপনার API key অ্যাপ্রুভ হয়েছে!"
+        elif status=="suspended" or reason=="suspend":
+            head="⏸️ আপনার API key সাময়িক বন্ধ করা হয়েছে।"
+        elif status=="revoked" or reason=="revoke":
+            head="🚫 আপনার API key বাতিল করা হয়েছে।"
+        elif status=="rejected" or reason=="reject":
+            head="❌ আপনার API key আবেদন রিজেক্ট হয়েছে।"
+        else:
+            head="🔑 API key আপডেট হয়েছে।"
+        text=head
+        if include_key:
+            text+=("\n\nKey ID (ট্যাপ করলেই কপি হবে):\n<code>"+str(app.get("keyId") or "")+"</code>\n\n"
+                   "API Key (secret, ট্যাপ করলেই কপি হবে):\n<code>"+api_key+"</code>\n\n"
+                   "⚠️ এই key কাউকে দেবেন না। প্রোফাইল → 🔑 API Key-তে key সরাসরি দেখা/কপি, "
+                   "Reset আর ডকুমেন্ট ডাউনলোড/কপি করা যাবে।")
         try:
-            # Claim first (CAS) so a second host can never re-send the key.
-            fs_put("devstore_apiapps", app["id"], {"keyDelivered": True},
-                   mask=["keyDelivered"], precondition_ut=app["_ut"])
+            fs_put("devstore_apiapps",app["id"],
+                   {"keyDelivered":True,"apiNotifyPending":False},
+                   mask=["keyDelivered","apiNotifyPending"],
+                   precondition_ut=app["_ut"])
         except Exception:
             continue
-        if send_buyer_text(tg, text, parse_mode="HTML"):
-            sent += 1
-            try:
-                send_buyer_document(tg, "marketnova-api-document.txt",
-                    _api_docs_text(app.get("keyId")).encode("utf-8"),
-                    "📄 API ডকুমেন্ট ফাইল — ডাউনলোড করে রাখুন",
-                    mime="text/plain")
-            except Exception:
-                log("api docs document send failed keyId=%s" % app.get("keyId"))
-            log("api key delivered keyId=%s" % app.get("keyId"))
+        if send_buyer_text(tg,text,parse_mode="HTML"):
+            sent+=1
+            if include_key:
+                try:
+                    send_buyer_document(tg,"marketnova-api-document.txt",
+                        _api_docs_text(app.get("keyId")).encode("utf-8"),
+                        "📄 API ডকুমেন্ট ফাইল — ডাউনলোড করে রাখুন",mime="text/plain")
+                except Exception:
+                    log("api docs document send failed keyId=%s"%app.get("keyId"))
+            log("api notify sent reason=%s keyId=%s"%(reason,app.get("keyId")))
         else:
             try:
-                fs_put("devstore_apiapps", app["id"], {"keyDelivered": False},
-                       mask=["keyDelivered"])
+                fs_put("devstore_apiapps",app["id"],
+                       {"keyDelivered":False,"apiNotifyPending":True},
+                       mask=["keyDelivered","apiNotifyPending"])
             except Exception:
                 pass
     return sent

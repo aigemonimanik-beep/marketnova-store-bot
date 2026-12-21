@@ -904,10 +904,568 @@ def claim_stock_pieces(product_id, qty):
         if not progressed:
             break
     if taken:
+        # Sold pieces -> sheet-sync exclusion, so a public Google Sheet
+        # still containing them can never re-add them to stock.
+        _sheet_record_sold(product_id, taken)
         # Synchronous recount: async thread left stockCount/display stale
         # after delivery (37 shown after 5+1 sold, 2026-12-21).
         recount_stock(product_id)
     return taken
+
+# ---------- Google Sheet auto-sync for sell products (2026-12-21) ----------
+# Owner items 1-2: a sell product may carry a public Google Sheet link
+# (sheetLink; aliases sheetUrl/googleSheetLink). The sheet is READ-ONLY
+# for us (public link, no Google login), so sold pieces can never be
+# deleted from the owner's sheet itself; instead this sync keeps the
+# store stock true: new sheet pieces are pulled in automatically, sheet
+# pieces the owner removes from the sheet leave stock, and sold/admin-
+# removed pieces are NEVER re-added even while they still sit in the
+# sheet. Provenance + exclusion are hash->count maps (no plaintext) in a
+# separate state doc devstore_settings/sheetSync__<productId> so they
+# never bloat or leak through the public catalog snapshot; publish_
+# catalog also strips the link fields from sellProducts.
+# Runs where STOCK_KEY exists (local delivery_only thread every 90s;
+# watcher full_cycle calls the same code, guarded by key presence, so
+# the GitHub watcher without the key is a no-op). Per-product CAS claim
+# in the state doc prevents double-add if two hosts ever both have key.
+import re as _re
+import urllib.parse as _urlparse
+from collections import Counter as _Counter
+
+SHEET_SYNC_INTERVAL = 90          # seconds between sync passes
+_SHEET_CLAIM_TTL = 180            # sync claim expiry (crash safety)
+_SHEET_SOLD_CAP = 60000           # soldHashes entries cap (oldest pruned)
+_SHEET_INSTANCE = uuid.uuid4().hex[:12]
+_sheet_sync_last = [0.0]
+_sheet_link_cache = {}
+
+def _sheet_link(prod):
+    for k in ("sheetLink", "sheetUrl", "googleSheetLink"):
+        v = str((prod or {}).get(k) or "").strip()
+        if v:
+            return v
+    return ""
+
+def _piece_hash(text):
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:32]
+
+def _sheet_csv_url(link):
+    """Public Google Sheet link -> CSV export URL. docs.google.com only,
+    mirroring googleSheetCsvUrl() in the admin HTML."""
+    u = str(link or "").strip()
+    try:
+        host = (_urlparse.urlparse(u).hostname or "").lower()
+    except Exception:
+        return ""
+    if host != "docs.google.com":
+        return ""
+    m = _re.search(r"docs\.google\.com/spreadsheets/d/e/([A-Za-z0-9_-]+)", u)
+    if m:
+        return ("https://docs.google.com/spreadsheets/d/e/" + m.group(1)
+                + "/pub?output=csv")
+    m = _re.search(r"docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)", u)
+    if not m:
+        return ""
+    gid = _re.search(r"[?#&]gid=(\d+)", u)
+    return ("https://docs.google.com/spreadsheets/d/" + m.group(1)
+            + "/export?format=csv" + ("&gid=" + gid.group(1) if gid else ""))
+
+class _SheetRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = (_urlparse.urlparse(newurl).hostname or "").lower()
+        if not (host == "docs.google.com" or host.endswith(".google.com")
+                or host.endswith(".googleusercontent.com")):
+            raise RuntimeError("sheet redirect to non-Google host blocked")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def _fetch_sheet_csv(link):
+    """Fetch public sheet CSV text. Raises on any failure; caller must
+    make NO stock change on error (fetch failure = no change)."""
+    url = _sheet_csv_url(link)
+    if not url:
+        raise RuntimeError("not a docs.google.com sheet link")
+    req = urllib.request.Request(url, headers={"User-Agent": "MarketNovaStore/1.0"})
+    opener = urllib.request.build_opener(_SheetRedirectHandler())
+    with opener.open(req, timeout=20) as r:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        raw = r.read(25 * 1024 * 1024 + 1)
+    if len(raw) > 25 * 1024 * 1024:
+        raise RuntimeError("sheet CSV too large")
+    if "text/html" in ctype:
+        raise RuntimeError("sheet is not public (HTML login page)")
+    text = raw.decode("utf-8-sig")  # strict: corrupt bytes = no change
+    if text.lstrip().startswith("<"):
+        raise RuntimeError("sheet is not public (HTML response)")
+    return text
+
+def _parse_sheet_csv(text):
+    """Mirror parseStockText(csv) in the admin HTML exactly, so hashes
+    match pieces the owner already added from the same sheet: cells
+    split on , \\t ; with quote handling, trimmed, piece = cells joined
+    by tab, first-row header skipped. (Column A alone would NOT match
+    existing stock pieces, which are whole-row tab-joined.)"""
+    out = []
+    lines = _re.split(r"\r?\n", str(text or ""))
+    for i, ln in enumerate(lines):
+        if not ln.strip():
+            continue
+        cells, cur, q, j = [], "", False, 0
+        while j < len(ln):
+            ch = ln[j]
+            if q:
+                if ch == '"':
+                    if j + 1 < len(ln) and ln[j + 1] == '"':
+                        cur += '"'; j += 1
+                    else:
+                        q = False
+                else:
+                    cur += ch
+            elif ch == '"':
+                q = True
+            elif ch in ",\t;":
+                cells.append(cur.strip()); cur = ""
+            else:
+                cur += ch
+            j += 1
+        cells.append(cur.strip())
+        if not cells[0]:
+            continue
+        if (i == 0 and len(cells) >= 2
+                and _re.match(r"^(email|e-mail|account|id|name|username|user|password|login|আইডি|নাম|অ্যাকাউন্ট)$", cells[0], _re.I)
+                and _re.match(r"^(email|e-mail|account|id|name|username|user|password|login|পাসওয়ার্ড)$", cells[1] or "", _re.I)):
+            continue
+        out.append("\t".join(cells))
+    return out
+
+def _sheet_state_id(product_id):
+    return "sheetSync__" + str(product_id)
+
+def _sheet_state(product_id):
+    return fs_get("devstore_settings", _sheet_state_id(product_id),
+                  fresh=True) or {}
+
+def _product_has_sheet_link(product_id):
+    hit = _sheet_link_cache.get(product_id)
+    if hit and time.time() - hit[0] < 30:
+        return hit[1]
+    try:
+        prod = fs_get_fields("devstore_sellproducts", product_id,
+                             ["sheetLink", "sheetUrl", "googleSheetLink"]) or {}
+        has = bool(_sheet_link(prod))
+    except Exception:
+        has = False
+    _sheet_link_cache[product_id] = (time.time(), has)
+    return has
+
+def _enc_piece_hash(enc):
+    """Hash of a stock piece's plaintext, or None if it cannot be
+    decrypted here (enc1: without/with wrong key). Plaintext pieces
+    hash as themselves."""
+    if str(enc).startswith("enc1:"):
+        text = decrypt_piece(enc)
+        if text is None or str(text).startswith("enc1:"):
+            return None
+        return _piece_hash(text)
+    return _piece_hash(enc)
+
+def _sheet_record_sold(product_id, enc_pieces, delta=1):
+    """Record claimed (sold) pieces in the exclusion map at claim time,
+    so sync never re-adds them while they remain in the owner's sheet.
+    delta=-1 undoes it when claimed pieces are restored to stock.
+    No-op without STOCK_KEY or sheet link; sync's disappearance
+    detection backstops any miss (e.g. claim on a keyless host)."""
+    try:
+        if not product_id or not enc_pieces or not stock_key():
+            return
+        if not _product_has_sheet_link(product_id):
+            return
+        hashes = [h for h in (_enc_piece_hash(x) for x in enc_pieces) if h]
+        if not hashes:
+            return
+        for _ in range(5):
+            st = _sheet_state(product_id)
+            if not st and delta < 0:
+                return
+            sold = dict(st.get("soldHashes") or {})
+            prov = dict(st.get("sheetHashes") or {})
+            for h in hashes:
+                sold[h] = max(0, int(sold.get(h) or 0) + delta)
+                if sold[h] == 0:
+                    sold.pop(h, None)
+                if delta > 0 and prov.get(h):
+                    prov[h] = max(0, int(prov[h]) - delta)
+                    if prov[h] == 0:
+                        prov.pop(h, None)
+            if len(sold) > _SHEET_SOLD_CAP:
+                sold = dict(list(sold.items())[-50000:])
+                log(f"sheet sync {product_id}: soldHashes pruned to 50000")
+            fields = {"productId": product_id, "sheetHashes": prov,
+                      "soldHashes": sold}
+            try:
+                if st.get("_ut"):
+                    fs_put("devstore_settings", _sheet_state_id(product_id),
+                           fields, mask=list(fields),
+                           precondition_ut=st["_ut"])
+                else:
+                    fs_put("devstore_settings", _sheet_state_id(product_id),
+                           fields, mask=list(fields))
+                return
+            except RuntimeError:
+                continue  # CAS conflict: re-read and retry
+    except Exception:
+        log(f"sheet sold-record failed {product_id}:\n" + traceback.format_exc())
+
+def _sheet_unrecord_sold(product_id, enc_pieces):
+    _sheet_record_sold(product_id, enc_pieces, delta=-1)
+
+def _sheet_sync_plan(sheet_pieces, stock_counter, prov, sold):
+    """Pure sync decision. Counters/dicts are hash->count.
+    Returns additions {hash:(text,count)}, removals {hash:count},
+    new_prov, new_sold, newly_excluded count.
+    Rules: target sheet-sourced in stock = sheet - sold; add the
+    shortfall; remove only provenance (sheet-sourced) excess, never
+    manual/file pieces; provenance pieces that vanished from stock
+    while still in the sheet were sold (unrecorded) or admin-removed
+    -> exclusion, never re-added."""
+    sheet_counter = _Counter()
+    text_by_hash = {}
+    for p in sheet_pieces:
+        h = _piece_hash(p)
+        sheet_counter[h] += 1
+        text_by_hash.setdefault(h, p)
+    prov = {h: int(c) for h, c in (prov or {}).items() if int(c or 0) > 0}
+    sold = {h: int(c) for h, c in (sold or {}).items() if int(c or 0) > 0}
+    additions, removals = {}, {}
+    new_prov, newly_excluded = {}, 0
+    for h in set(sheet_counter) | set(stock_counter) | set(prov) | set(sold):
+        sheet_c = sheet_counter.get(h, 0)
+        stock_c = int(stock_counter.get(h, 0) or 0)
+        prov_c = prov.get(h, 0)
+        sold_c = sold.get(h, 0)
+        # Vanished provenance pieces still present in the sheet:
+        # sold-without-record or admin-removed. The part explained by
+        # the owner shrinking the sheet is not exclusion.
+        disappeared = max(0, prov_c - stock_c)
+        sheet_shrink = max(0, prov_c - sheet_c)
+        excluded_now = max(0, disappeared - sheet_shrink)
+        if excluded_now:
+            sold_c += excluded_now
+            prov_c -= excluded_now
+            newly_excluded += excluded_now
+            sold[h] = sold_c
+        target = max(0, sheet_c - sold_c)
+        add = max(0, target - stock_c)
+        remove = max(0, min(prov_c, stock_c) - target)
+        if add:
+            additions[h] = (text_by_hash[h], add)
+        if remove:
+            removals[h] = remove
+        prov_after = prov_c + add - remove
+        prov_after = max(0, min(prov_after, stock_c + add - remove))
+        if prov_after:
+            new_prov[h] = prov_after
+    return {"additions": additions, "removals": removals,
+            "new_prov": new_prov, "new_sold": sold,
+            "newly_excluded": newly_excluded,
+            "sheet_count": sum(sheet_counter.values()),
+            "sheet_counter": dict(sheet_counter)}
+
+def _baseline_sold_hashes(product_id):
+    """First sync only: pieces already delivered for this product (sold
+    before sheet sync existed) must not be re-added from the sheet."""
+    sold = {}
+    try:
+        orders = fs_query("devstore_orders", [("productId", product_id)],
+                          None, limit=2000)
+    except Exception:
+        orders = []
+    for o in orders:
+        for enc in (o.get("deliveryItemsEnc") or []):
+            h = _enc_piece_hash(enc)
+            if h:
+                sold[h] = sold.get(h, 0) + 1
+    return sold
+
+def _stock_chunks(product_id):
+    chunks = fs_query("devstore_sellstock", [("productId", product_id)],
+                      None, limit=500)
+    counter = _Counter()
+    total = 0
+    for ch in chunks:
+        for enc in (ch.get("pieces") or []):
+            total += 1
+            h = _enc_piece_hash(enc)
+            if h:
+                counter[h] += 1
+    return chunks, counter, total
+
+def _apply_sheet_removals(product_id, removals):
+    """CAS-remove provenance pieces from stock chunks. Returns
+    actual removed {hash:count}; partial on repeated conflict is
+    retried next sync (provenance kept for the remainder)."""
+    remaining = dict(removals)
+    actual = {}
+    for _round in range(4):
+        if not any(remaining.values()):
+            break
+        chunks = fs_query("devstore_sellstock",
+                          [("productId", product_id)], None, limit=500)
+        chunks.sort(key=lambda c: str(c.get("createdAt") or ""))
+        progressed = False
+        for ch in chunks:
+            if not any(remaining.values()):
+                break
+            pieces = list(ch.get("pieces") or [])
+            keep, dropped = [], {}
+            for enc in pieces:
+                h = _enc_piece_hash(enc)
+                if h and remaining.get(h, 0) > 0:
+                    remaining[h] -= 1
+                    dropped[h] = dropped.get(h, 0) + 1
+                else:
+                    keep.append(enc)
+            if not dropped:
+                continue
+            try:
+                if keep:
+                    fs_put_known("devstore_sellstock", ch["id"], ch,
+                                 {"pieces": keep})
+                else:
+                    fs_delete("devstore_sellstock", ch["id"])
+                for h, c in dropped.items():
+                    actual[h] = actual.get(h, 0) + c
+                progressed = True
+            except Exception:
+                for h, c in dropped.items():
+                    remaining[h] += c
+                progressed = True  # conflict: re-read and retry
+                break
+        if not progressed:
+            break
+    return actual
+
+def sheet_sync_product(prod, fetch=None):
+    """Sync one sell product with its public Google Sheet. Returns a
+    stats dict or None when skipped (no link / no key / claimed)."""
+    pid = (prod or {}).get("id")
+    link = _sheet_link(prod)
+    if not pid or not link or not stock_key():
+        return None
+    fetch = fetch or _fetch_sheet_csv
+    st = _sheet_state(pid)
+    claim_at = 0.0
+    try:
+        claim_at = datetime.fromisoformat(
+            str(st.get("syncClaimAt") or "")).timestamp()
+    except Exception:
+        claim_at = 0.0
+    if (st.get("syncClaimBy") and st.get("syncClaimBy") != _SHEET_INSTANCE
+            and time.time() - claim_at < _SHEET_CLAIM_TTL):
+        return None  # another host is syncing this product
+    claim_fields = {"productId": pid, "syncClaimBy": _SHEET_INSTANCE,
+                    "syncClaimAt": datetime.now(Dhaka).isoformat()}
+    try:
+        if st.get("_ut"):
+            fs_put("devstore_settings", _sheet_state_id(pid), claim_fields,
+                   mask=list(claim_fields), precondition_ut=st["_ut"])
+        else:
+            fs_put("devstore_settings", _sheet_state_id(pid), claim_fields,
+                   mask=list(claim_fields))
+            if _sheet_state(pid).get("syncClaimBy") != _SHEET_INSTANCE:
+                return None  # lost create race
+    except RuntimeError:
+        return None  # CAS lost: someone else claimed/updated
+    try:
+        return _sheet_sync_claimed(prod, link, fetch)
+    except Exception:
+        log(f"sheet sync failed {pid}:\n" + traceback.format_exc())
+        try:
+            fs_put("devstore_settings", _sheet_state_id(pid),
+                   {"syncClaimBy": "", "lastError": "sync error",
+                    "lastErrorAt": datetime.now(Dhaka).isoformat()},
+                   mask=["syncClaimBy", "lastError", "lastErrorAt"])
+        except Exception:
+            pass
+        return {"productId": pid, "error": "sync error"}
+    finally:
+        _sheet_link_cache[pid] = (time.time(), True)
+
+def _sheet_sync_claimed(prod, link, fetch):
+    pid = prod["id"]
+    st = _sheet_state(pid)
+    link_hash = hashlib.sha256(link.encode("utf-8")).hexdigest()[:16]
+    baseline = (not st.get("baselined")) or st.get("linkHash") != link_hash
+    try:
+        sheet_pieces = _parse_sheet_csv(fetch(link))
+    except Exception as e:
+        # Fetch failure = NO stock change. Clear shrink confirmation so
+        # a wipe needs two consecutive successful identical reads.
+        fs_put("devstore_settings", _sheet_state_id(pid),
+               {"syncClaimBy": "", "pendingSheetSig": "",
+                "lastError": str(e)[:200],
+                "lastErrorAt": datetime.now(Dhaka).isoformat()},
+               mask=["syncClaimBy", "pendingSheetSig", "lastError",
+                     "lastErrorAt"])
+        log(f"sheet sync {pid}: fetch failed, stock untouched: {e}")
+        return {"productId": pid, "error": str(e)}
+    chunks, stock_counter, stock_total = _stock_chunks(pid)
+    prov = dict(st.get("sheetHashes") or {})
+    sold = dict(st.get("soldHashes") or {})
+    if baseline:
+        # Baseline provenance = sheet pieces already in stock; existing
+        # (manual/file) stock is never deleted by first sync. Sold
+        # before this feature are excluded via delivered orders.
+        sheet_counter0 = _Counter(_piece_hash(p) for p in sheet_pieces)
+        prov = {h: min(c, stock_counter.get(h, 0))
+                for h, c in sheet_counter0.items()
+                if min(c, stock_counter.get(h, 0)) > 0}
+        for h, c in _baseline_sold_hashes(pid).items():
+            sold[h] = max(int(sold.get(h) or 0), c)
+    # Crash recovery: additions inserted last time but final state not
+    # written -> tagged chunks prove they landed; count as provenance.
+    pending_add = st.get("pendingAdd") or {}
+    if pending_add.get("id") and any(
+            ch.get("sheetSyncId") == pending_add["id"] for ch in chunks):
+        for h, c in (pending_add.get("hashes") or {}).items():
+            prov[h] = min(stock_counter.get(h, 0),
+                          int(prov.get(h) or 0) + int(c or 0))
+    plan = _sheet_sync_plan(sheet_pieces, stock_counter, prov, sold)
+    prov_total = sum(int(c or 0) for c in prov.values())
+    # Empty / drastic-shrink guard: never wipe provenance stock on one
+    # suspicious read; the identical sheet must be seen twice in a row
+    # (next sync pass) before removals apply.
+    suspicious = bool(plan["removals"]) and prov_total > 0 and (
+        plan["sheet_count"] == 0
+        or (prov_total >= 50 and plan["sheet_count"] <= prov_total * 0.1))
+    sheet_sig = hashlib.sha256(json.dumps(
+        plan["sheet_counter"], sort_keys=True).encode()).hexdigest()[:16]
+    if suspicious and st.get("pendingSheetSig") != sheet_sig:
+        fs_put("devstore_settings", _sheet_state_id(pid),
+               {"syncClaimBy": "", "pendingSheetSig": sheet_sig,
+                "lastSyncAt": datetime.now(Dhaka).isoformat(),
+                "lastSheetCount": plan["sheet_count"]},
+               mask=["syncClaimBy", "pendingSheetSig", "lastSyncAt",
+                     "lastSheetCount"])
+        log(f"sheet sync {pid}: suspicious shrink sheet="
+            f"{plan['sheet_count']} provenance={prov_total}; "
+            f"waiting one more identical read, stock untouched")
+        return {"productId": pid, "deferred": True,
+                "sheet": plan["sheet_count"]}
+    actual_removed = (_apply_sheet_removals(pid, plan["removals"])
+                      if plan["removals"] else {})
+    added = 0
+    if plan["additions"]:
+        sync_id = "ss_" + uuid.uuid4().hex[:12]
+        add_hashes = {h: c for h, (_t, c) in plan["additions"].items()}
+        fs_put("devstore_settings", _sheet_state_id(pid),
+               {"pendingAdd": {"id": sync_id, "hashes": add_hashes,
+                               "at": datetime.now(Dhaka).isoformat()}},
+               mask=["pendingAdd"])
+        enc_pieces = []
+        for _h, (text, c) in plan["additions"].items():
+            enc_pieces.extend(encrypt_piece(text) for _ in range(c))
+        for i in range(0, len(enc_pieces), 200):
+            fs_put("devstore_sellstock", "stk_" + uuid.uuid4().hex[:12],
+                   {"productId": pid, "pieces": enc_pieces[i:i + 200],
+                    "createdAt": datetime.now(Dhaka).isoformat(),
+                    "source": "sheetSync", "sheetSyncId": sync_id})
+            added += len(enc_pieces[i:i + 200])
+    removed_total = sum(actual_removed.values())
+    # Final provenance/sold merge against fresh state (a sale during
+    # sync records sold + reduces provenance; never overwrite that).
+    _ch2, stock_after, stock_after_total = _stock_chunks(pid)
+    new_prov = dict(plan["new_prov"])
+    for h, planned in plan["removals"].items():
+        short = planned - actual_removed.get(h, 0)
+        if short > 0:  # removal incomplete: keep provenance, retry later
+            new_prov[h] = min(stock_after.get(h, 0),
+                              int(new_prov.get(h) or 0) + short)
+    for _ in range(3):
+        fresh = _sheet_state(pid)
+        merged_sold = dict(plan["new_sold"])
+        for h, c in (fresh.get("soldHashes") or {}).items():
+            merged_sold[h] = max(int(merged_sold.get(h) or 0), int(c or 0))
+        if len(merged_sold) > _SHEET_SOLD_CAP:
+            merged_sold = dict(list(merged_sold.items())[-50000:])
+        final_prov = {}
+        for h, c in new_prov.items():
+            cap = stock_after.get(h, 0)
+            if actual_removed.get(h, 0) >= plan["removals"].get(h, 0):
+                cap = min(cap, max(0, plan["sheet_counter"].get(h, 0)
+                                   - int(merged_sold.get(h) or 0)))
+            v = max(0, min(int(c or 0), cap))
+            if v:
+                final_prov[h] = v
+        fields = {"productId": pid, "sheetHashes": final_prov,
+                  "soldHashes": merged_sold, "baselined": True,
+                  "linkHash": link_hash, "syncClaimBy": "",
+                  "pendingSheetSig": "", "pendingAdd": {},
+                  "lastSyncAt": datetime.now(Dhaka).isoformat(),
+                  "lastSheetCount": plan["sheet_count"],
+                  "lastAdded": added, "lastRemoved": removed_total,
+                  "lastError": ""}
+        try:
+            if fresh.get("_ut"):
+                fs_put("devstore_settings", _sheet_state_id(pid), fields,
+                       mask=list(fields), precondition_ut=fresh["_ut"])
+            else:
+                fs_put("devstore_settings", _sheet_state_id(pid), fields,
+                       mask=list(fields))
+            break
+        except RuntimeError:
+            continue
+    changed = bool(added or removed_total or baseline)
+    if changed or int(prod.get("stockCount") or 0) != stock_after_total:
+        # True remaining count + debounced catalog republish, so the
+        # app shows remaining stock after sales/sync (item 1).
+        recount_stock(pid)
+    if changed or st.get("lastError"):
+        try:
+            fs_put("devstore_sellproducts", pid,
+                   {"sheetSyncAt": datetime.now(Dhaka).isoformat(),
+                    "sheetSyncAdded": added,
+                    "sheetSyncRemoved": removed_total,
+                    "sheetSyncError": ""},
+                   mask=["sheetSyncAt", "sheetSyncAdded",
+                         "sheetSyncRemoved", "sheetSyncError"])
+        except Exception:
+            pass
+    if changed or plan["newly_excluded"]:
+        log(f"sheet sync {pid} ({prod.get('title') or ''}): "
+            f"sheet={plan['sheet_count']} added={added} "
+            f"removed={removed_total} excluded={plan['newly_excluded']} "
+            f"stock={stock_after_total} baseline={baseline}")
+    return {"productId": pid, "sheet": plan["sheet_count"],
+            "added": added, "removed": removed_total,
+            "excluded": plan["newly_excluded"],
+            "stock": stock_after_total, "baseline": baseline}
+
+def sheet_sync_all():
+    """One sync pass over sell products carrying a sheet link.
+    No STOCK_KEY on this host -> no-op (encrypted stock cannot be
+    read/written safely); local delivery_only owns it then."""
+    if not stock_key():
+        return []
+    if time.time() - _sheet_sync_last[0] < SHEET_SYNC_INTERVAL - 10:
+        return []
+    _sheet_sync_last[0] = time.time()
+    out = []
+    try:
+        products = fs_list("devstore_sellproducts")
+    except Exception:
+        log("sheet sync product list failed:\n" + traceback.format_exc())
+        return []
+    for prod in products:
+        if not _sheet_link(prod):
+            continue
+        try:
+            r = sheet_sync_product(prod)
+            if r:
+                out.append(r)
+        except Exception:
+            log(f"sheet sync product error {prod.get('id')}:\n"
+                + traceback.format_exc())
+    return out
 
 def _restore_plan_stock(order, qty):
     """Per-plan stock: give the reserved pieces back to that plan only."""
@@ -990,6 +1548,7 @@ def process_sell_orders(orders=None):
                     fs_put("devstore_sellstock", "stk_" + uuid.uuid4().hex[:12],
                            {"productId": o.get("productId"), "pieces": enc_items,
                             "createdAt": datetime.now(Dhaka).isoformat()})
+                    _sheet_unrecord_sold(o.get("productId"), enc_items)
                     recount_stock(o.get("productId"))
                 if o.get("planStockUsed"):
                     _restore_plan_stock(o, qty)
@@ -1006,6 +1565,7 @@ def process_sell_orders(orders=None):
                 fs_put("devstore_sellstock", "stk_" + uuid.uuid4().hex[:12],
                        {"productId": o.get("productId"), "pieces": enc_items,
                         "createdAt": datetime.now(Dhaka).isoformat()})
+                _sheet_unrecord_sold(o.get("productId"), enc_items)
                 recount_stock(o.get("productId"))
                 fs_put("devstore_orders", o["id"],
                        {"status": "pending-delivery", "botSent": False},
@@ -1427,6 +1987,13 @@ def publish_catalog(force=False):
     try:
         def clean(docs):
             return [{k: v for k, v in d.items() if k != "_ut"} for d in docs]
+        def clean_sell(docs):
+            # Never publish the owner's Google Sheet link / sync hashes
+            # in the public catalog: anyone could download all stock.
+            drop = ("_ut", "sheetLink", "sheetUrl", "googleSheetLink",
+                    "sheetHashes", "soldHashes")
+            return [{k: v for k, v in d.items() if k not in drop}
+                    for d in docs]
         main = fs_get("devstore_settings", "main") or {}
         main.pop("_ut", None)
         cat = {"settings": main,
@@ -1434,7 +2001,7 @@ def publish_catalog(force=False):
                "products": clean(fs_list("devstore_products")),
                "payments": clean(fs_list("devstore_payments")),
                "sellCats": clean(fs_list("devstore_sellcats")),
-               "sellProducts": clean(fs_list("devstore_sellproducts"))}
+               "sellProducts": clean_sell(fs_list("devstore_sellproducts"))}
         payload = json.dumps(cat, ensure_ascii=False)
         CH = 700000
         parts = [payload[i:i + CH] for i in range(0, len(payload), CH)] or [""]
@@ -1732,6 +2299,7 @@ def full_cycle():
                      ("process_buyer_notifications", lambda: _locked_delivery(process_buyer_notifications)),
                      ("ensure_voice_intro", ensure_voice_intro),
                      ("publish_catalog", publish_catalog),
+                     ("sheet_sync", sheet_sync_all),
                      ("check_backup_request", check_backup_request),
                      ("backup", backup)]:
         try:

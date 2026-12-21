@@ -848,6 +848,20 @@ def deliver_sell_order(order, items, file_part=None):
                  "deliveryError": ""})
     return True
 
+def recount_stock(product_id):
+    """stockCount := actual remaining pieces (serial stock, sell-bot style).
+    Blind +/- increments drifted (845 pieces showed 1690); recount cannot."""
+    try:
+        chunks = fs_query("devstore_sellstock", [("productId", product_id)],
+                          None, limit=500)
+        n = sum(len(c.get("pieces") or []) for c in chunks)
+        fs_put("devstore_sellproducts", product_id, {"stockCount": n},
+               mask=["stockCount"])
+        return n
+    except Exception as e:
+        log(f"stock recount failed {product_id}: {e}")
+        return None
+
 def claim_stock_pieces(product_id, qty):
     taken = []
     for _ in range(6):
@@ -877,15 +891,8 @@ def claim_stock_pieces(product_id, qty):
         if not progressed:
             break
     if taken:
-        def _dec(n=len(taken)):
-            try:
-                prod = fs_get("devstore_sellproducts", product_id, fresh=True)
-                if prod:
-                    fs_put("devstore_sellproducts", product_id,
-                           {"stockCount": max(0, int(prod.get("stockCount") or 0) - n)},
-                           mask=["stockCount"])
-            except Exception as e: log(f"stockCount dec failed: {e}")
-        threading.Thread(target=_dec, daemon=True).start()
+        threading.Thread(target=recount_stock, args=(product_id,),
+                         daemon=True).start()
     return taken
 
 def _restore_plan_stock(order, qty):
@@ -969,11 +976,7 @@ def process_sell_orders(orders=None):
                     fs_put("devstore_sellstock", "stk_" + uuid.uuid4().hex[:12],
                            {"productId": o.get("productId"), "pieces": enc_items,
                             "createdAt": datetime.now(Dhaka).isoformat()})
-                    prod = fs_get("devstore_sellproducts", o.get("productId"))
-                    if prod:
-                        fs_put("devstore_sellproducts", o["productId"],
-                               {"stockCount": int(prod.get("stockCount") or 0) + len(enc_items)},
-                               mask=["stockCount"])
+                    recount_stock(o.get("productId"))
                 if o.get("planStockUsed"):
                     _restore_plan_stock(o, qty)
                 change_balance(o["uid"], float(o.get("price") or 0), True, reason="refund", ref=o["id"])
@@ -989,11 +992,7 @@ def process_sell_orders(orders=None):
                 fs_put("devstore_sellstock", "stk_" + uuid.uuid4().hex[:12],
                        {"productId": o.get("productId"), "pieces": enc_items,
                         "createdAt": datetime.now(Dhaka).isoformat()})
-                prod = fs_get("devstore_sellproducts", o.get("productId"))
-                if prod:
-                    fs_put("devstore_sellproducts", o["productId"],
-                           {"stockCount": int(prod.get("stockCount") or 0) + len(enc_items)},
-                           mask=["stockCount"])
+                recount_stock(o.get("productId"))
                 fs_put("devstore_orders", o["id"],
                        {"status": "pending-delivery", "botSent": False},
                        mask=["status", "botSent"])
@@ -1616,9 +1615,11 @@ def _notify_init_state():
         # snapshot existing products/stock silently (no flood for old items)
         snap = {}
         for col in ("devstore_products", "devstore_sellproducts"):
-            for x in fs_list_fields(col, ["title", "stockCount", "manualStock"]):
+            for x in fs_list_fields(col, ["title", "stockCount", "manualStock", "mode"]):
                 snap[x["id"]] = [x.get("title") or "",
-                                 int(x.get("stockCount") or 0) + int(x.get("manualStock") or 0)]
+                                 int(x.get("stockCount") or 0)
+                                 + (int(x.get("manualStock") or 0)
+                                    if x.get("mode") == "manual" else 0)]
         st["notify_prod_snap"] = snap
         _save_state(st)
         log("notify system initialized (watermark now, old items silent)")
@@ -1675,7 +1676,8 @@ def notify_events():
         rows = fs_recent_full(col, wm[col], limit=100)
         for x in rows:
             title = x.get("title") or "প্রোডাক্ট"
-            stock = int(x.get("stockCount") or 0) + int(x.get("manualStock") or 0)
+            stock = int(x.get("stockCount") or 0) + (
+                int(x.get("manualStock") or 0) if x.get("mode") == "manual" else 0)
             old = st["notify_prod_snap"].get(x["id"])
             if old is None:
                 queue_bot_msg(f"🆕 নতুন প্রোডাক্ট এসেছে!\n📦 {title}\n"

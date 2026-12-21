@@ -2582,6 +2582,269 @@ def process_api_requests():
             _api_finish(req, "error", {"error": "server_error_retry_new_request", "resultEnc": ""})
     return done
 
+
+# ---------- API key reveal (user checks/copies own key in mini app) ----------
+# Flow: mini app creates a reveal doc with an ephemeral P-256 public key ->
+# bot inbox gets a 6-digit code -> user enters code in mini app -> secret
+# key is encrypted to that ephemeral key (ECDH) and returned. Plaintext key
+# never sits in the database; a forged reveal doc only sends the code to
+# the real owner's inbox, so it cannot steal the key.
+_P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+_P256_A = _P256_P - 3
+_P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+_P256_G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+           0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+_P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+
+def _p256_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1; x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _P256_P == 0:
+        return None
+    if p1 == p2:
+        m = (3 * x1 * x1 + _P256_A) * pow(2 * y1, -1, _P256_P) % _P256_P
+    else:
+        m = (y2 - y1) * pow(x2 - x1, -1, _P256_P) % _P256_P
+    x3 = (m * m - x1 - x2) % _P256_P
+    return (x3, (m * (x1 - x3) - y1) % _P256_P)
+
+def _p256_mul(k, point):
+    result = None
+    addend = point
+    while k:
+        if k & 1:
+            result = _p256_add(result, addend)
+        addend = _p256_add(addend, addend)
+        k >>= 1
+    return result
+
+def _b64u_decode(t):
+    t = str(t or "").replace("-", "+").replace("_", "/")
+    t += "=" * (-len(t) % 4)
+    return base64.b64decode(t)
+
+def _b64u_encode(b):
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+def _p256_pub_from_jwk(jwk):
+    try:
+        x = int.from_bytes(_b64u_decode(jwk.get("x")), "big")
+        y = int.from_bytes(_b64u_decode(jwk.get("y")), "big")
+    except Exception:
+        return None
+    if not (0 < x < _P256_P and 0 < y < _P256_P):
+        return None
+    if (y * y - (x * x * x + _P256_A * x + _P256_B)) % _P256_P != 0:
+        return None
+    return (x, y)
+
+def _api_docs_text(key_id):
+    try:
+        import fsutil as _fs
+        pub = _fs.KEY or ""
+    except Exception:
+        pub = ""
+    return "\n".join([
+        "MarketNova Store — Reseller API Document",
+        "=========================================",
+        "Key ID (public): " + str(key_id or ""),
+        "API Key (secret): প্রোফাইল → 🔑 API Key বাটনে চেক/কপি করা যাবে, বটের ইনবক্সেও পাঠানো হয়েছে। কাউকে দেবেন না, কোডে সরাসরি লিখবেন না — environment variable-এ রাখুন।",
+        "",
+        "কীভাবে কাজ করে:",
+        "1) আপনার বট/ওয়েবসাইট/মিনি অ্যাপ থেকে নিচের ঠিকানায় একটা request পাঠান।",
+        "2) সিস্টেম যাচাই করে স্টক থেকে সিরিয়াল অনুযায়ী প্রোডাক্ট দেয়।",
+        "3) উত্তর encrypted থাকে — শুধু আপনার API key দিয়েই খোলা যায়।",
+        "",
+        "ঠিকানা (Supabase REST):",
+        "POST https://vnlqhfikobekmbvoefup.supabase.co/rest/v1/devstore_docs",
+        "Headers: apikey: <publishable key নিচে>, Authorization: Bearer <publishable key>, Content-Type: application/json, Prefer: resolution=merge-duplicates",
+        "Publishable key: " + pub,
+        "",
+        "Request body (JSON):",
+        '{"collection":"devstore_apirequests","id":"<keyId>_<requestId>","data":{',
+        '  "keyId":"' + str(key_id or "") + '", "requestId":"আপনার নিজের unique id (একই অর্ডারে আবার পাঠালে একই requestId রাখুন — দুইবার অর্ডার হবে না)",',
+        '  "action":"buy | products | balance", "productId":"sellprod_...", "qty":1, "planLabel":"",',
+        '  "ts": <unix seconds>, "signature":"<hmac hex>", "status":"pending"}}',
+        "",
+        "Signature: HMAC-SHA256(apiKey, action|productId|qty|planLabel|ts|requestId) — hex লেখা।",
+        "ts এখনকার সময়ের ১০ মিনিটের মধ্যে হতে হবে।",
+        "",
+        "উত্তর পড়ুন:",
+        "GET .../devstore_docs?select=data&collection=eq.devstore_apirequests&id=eq.<keyId>_<requestId>",
+        "status done হলে data.resultEnc খুলুন: key = SHA256(apiKey), ফরম্যাট api1:<nonce b64>:<tag b64>:<cipher b64>,",
+        "cipher = plain XOR SHA256(key+nonce+counter32be) stream, tag = HMAC-SHA256(key, nonce+cipher)-এর প্রথম 16 byte (b64)।",
+        "খুললে JSON পাবেন: buy হলে {ok,orderId,productId,title,qty,unitPrice,total,balanceAfter,items:[...]}",
+        "products হলে {ok,products:[{id,title,price,stock,minQty,plans}]} — balance হলে {ok,balance}।",
+        "status error হলে data.error-এ কারণ থাকবে (insufficient_balance / out_of_stock / rate_limited ইত্যাদি)।",
+        "",
+        "সীমা: মিনিটে ৩০ request, দিনে ৫০০ request, এক অর্ডারে সর্বোচ্চ ৫০০ পিস।",
+        "শুধু অটোমেটিক (শিট) স্টকের প্রোডাক্ট API-তে যাবে; ম্যানুয়াল স্টক API-তে যাবে না।",
+        "",
+        "Python উদাহরণ:",
+        "import hashlib, hmac, json, time, uuid, requests, base64",
+        "KEY_ID='" + str(key_id or "") + "'",
+        "API_KEY='...' # প্রোফাইল/বটের ইনবক্সে পাওয়া secret key",
+        "SB='https://vnlqhfikobekmbvoefup.supabase.co/rest/v1/devstore_docs'",
+        "PUB='" + pub + "'",
+        "H={'apikey':PUB,'Authorization':'Bearer '+PUB,'Content-Type':'application/json'}",
+        "def call(action, product_id='', qty=1, plan=''):",
+        "    rid=uuid.uuid4().hex[:16]; ts=int(time.time())",
+        "    msg=f'{action}|{product_id}|{qty}|{plan}|{ts}|{rid}'",
+        "    sig=hmac.new(API_KEY.encode(), msg.encode(), hashlib.sha256).hexdigest()",
+        "    doc={'collection':'devstore_apirequests','id':f'{KEY_ID}_{rid}',",
+        "         'data':{'keyId':KEY_ID,'requestId':rid,'action':action,'productId':product_id,",
+        "                 'qty':qty,'planLabel':plan,'ts':ts,'signature':sig,'status':'pending'}}",
+        "    requests.post(SB, headers={**H,'Prefer':'resolution=merge-duplicates'}, json=doc)",
+        "    for _ in range(60):",
+        "        r=requests.get(SB, headers=H, params={'select':'data','collection':'eq.devstore_apirequests','id':'eq.'+doc['id']}).json()",
+        "        d=r[0]['data'] if r else {}",
+        "        if d.get('status') in ('done','error'): return d",
+        "        time.sleep(1)",
+        "def open_result(enc):",
+        "    _,nonce_b64,tag,cipher_b64=enc.split(':',3)",
+        "    key=hashlib.sha256(API_KEY.encode()).digest()",
+        "    nonce=base64.b64decode(nonce_b64); cipher=base64.b64decode(cipher_b64)",
+        "    expect=base64.b64encode(hmac.new(key,nonce+cipher,hashlib.sha256).digest()[:16]).decode()",
+        "    assert hmac.compare_digest(expect,tag)",
+        "    out=bytearray(); ctr=0",
+        "    while len(out)<len(cipher):",
+        "        ks=hashlib.sha256(key+nonce+ctr.to_bytes(4,'big')).digest(); ctr+=1",
+        "        out+=bytes(a^b for a,b in zip(cipher[len(out):],ks))",
+        "    return json.loads(bytes(out[:len(cipher)]).decode())",
+        "",
+        "নিরাপত্তা: key ফাঁস হলে সাথে সাথে সাপোর্টে জানান — অ্যাডমিন পুরনো key বাতিল করে নতুন দিতে পারবে।",
+    ])
+
+def _reveal_app(rev):
+    app = fs_get("devstore_apiapps", str(rev.get("uid") or ""), fresh=True)
+    if not app or app.get("status") not in ("approved", "suspended"):
+        return None, None
+    if not app.get("keyEnc") or str(app.get("keyId") or "") != str(rev.get("keyId") or ""):
+        return None, None
+    tg = app.get("tgId")
+    if not tg:
+        user = fs_get("devstore_users", app["id"]) or {}
+        tg = user.get("tgId")
+    if not tg or str(tg) != str(rev.get("tgId") or ""):
+        return None, None
+    return app, tg
+
+def process_api_reveals():
+    if not stock_key():
+        return 0
+    done = 0
+    for want in ("pending-code", "code-entered"):
+        try:
+            revs = fs_query("devstore_apireveals", [("status", want)], None, limit=50)
+        except Exception:
+            continue
+        for rev in revs:
+            try:
+                exp = rev.get("expiresAt") or ""
+                expired = bool(exp) and datetime.now(timezone.utc) > datetime.fromisoformat(
+                    str(exp).replace("Z", "+00:00"))
+                if expired:
+                    fs_put("devstore_apireveals", rev["id"],
+                           {"status": "expired", "code": "", "codeHash": ""},
+                           mask=["status", "code", "codeHash"],
+                           precondition_ut=rev["_ut"])
+                    continue
+                app, tg = _reveal_app(rev)
+                if not app:
+                    fs_put("devstore_apireveals", rev["id"],
+                           {"status": "error", "error": "not_approved", "code": ""},
+                           mask=["status", "error", "code"],
+                           precondition_ut=rev["_ut"])
+                    continue
+                if want == "pending-code":
+                    last = app.get("lastRevealAt") or ""
+                    try:
+                        recent = last and (datetime.now(timezone.utc) - datetime.fromisoformat(
+                            str(last).replace("Z", "+00:00"))).total_seconds() < 60
+                    except Exception:
+                        recent = False
+                    if recent:
+                        fs_put("devstore_apireveals", rev["id"],
+                               {"status": "error", "error": "rate_limited"},
+                               mask=["status", "error"], precondition_ut=rev["_ut"])
+                        continue
+                    import secrets as _secrets
+                    code = "%06d" % _secrets.randbelow(1000000)
+                    code_hash = hashlib.sha256(
+                        (rev["id"] + ":" + code).encode()).hexdigest()
+                    # CAS claim first so two hosts never DM two codes.
+                    fs_put("devstore_apireveals", rev["id"],
+                           {"status": "code-sent", "codeHash": code_hash,
+                            "attempts": 0, "error": ""},
+                           mask=["status", "codeHash", "attempts", "error"],
+                           precondition_ut=rev["_ut"])
+                    try:
+                        fs_put("devstore_apiapps", app["id"],
+                               {"lastRevealAt": datetime.now(timezone.utc).isoformat()},
+                               mask=["lastRevealAt"])
+                    except Exception:
+                        pass
+                    text = ("🔑 API key দেখার কোড (১০ মিনিটের মধ্যে মিনি অ্যাপে দিন):\n"
+                            "<code>" + code + "</code>\n"
+                            "কোডটায় ট্যাপ করলেই কপি হবে। আপনি না চাইলে কাউকে দেবেন না।")
+                    if send_buyer_text(tg, text, parse_mode="HTML"):
+                        done += 1
+                    else:
+                        fs_put("devstore_apireveals", rev["id"],
+                               {"status": "pending-code", "codeHash": ""},
+                               mask=["status", "codeHash"])
+                else:
+                    # CAS claim before checking the code.
+                    fs_put("devstore_apireveals", rev["id"],
+                           {"status": "processing"},
+                           mask=["status"], precondition_ut=rev["_ut"])
+                    attempts = int(rev.get("attempts") or 0)
+                    expect = hashlib.sha256(
+                        (rev["id"] + ":" + str(rev.get("code") or "")).encode()).hexdigest()
+                    if attempts >= 5 or not hmac.compare_digest(
+                            expect, str(rev.get("codeHash") or "")):
+                        attempts += 1
+                        fs_put("devstore_apireveals", rev["id"],
+                               {"status": "error" if attempts >= 5 else "code-sent",
+                                "attempts": attempts, "code": "",
+                                "error": "wrong_code"},
+                               mask=["status", "attempts", "code", "error"])
+                        continue
+                    client_pub = _p256_pub_from_jwk(rev.get("pubJwk") or {})
+                    api_key = decrypt_piece(app.get("keyEnc"))
+                    if not client_pub or not api_key:
+                        fs_put("devstore_apireveals", rev["id"],
+                               {"status": "error", "error": "key_unavailable", "code": ""},
+                               mask=["status", "error", "code"])
+                        continue
+                    priv = int.from_bytes(os.urandom(32), "big") % (_P256_N - 1) + 1
+                    server_pub = _p256_mul(priv, _P256_G)
+                    shared = _p256_mul(priv, client_pub)
+                    derived = hashlib.sha256(shared[0].to_bytes(32, "big")).digest()
+                    nonce = os.urandom(12)
+                    cipher = _xor_stream(derived, nonce, api_key.encode())
+                    tag = base64.b64encode(
+                        hmac.new(derived, nonce + cipher, hashlib.sha256).digest()[:16]).decode()
+                    result_enc = "api1:%s:%s:%s" % (
+                        base64.b64encode(nonce).decode(), tag,
+                        base64.b64encode(cipher).decode())
+                    fs_put("devstore_apireveals", rev["id"],
+                           {"status": "done", "resultEnc": result_enc,
+                            "serverPubJwk": {"kty": "EC", "crv": "P-256",
+                                             "x": _b64u_encode(server_pub[0].to_bytes(32, "big")),
+                                             "y": _b64u_encode(server_pub[1].to_bytes(32, "big"))},
+                            "code": "", "codeHash": "", "error": ""},
+                           mask=["status", "resultEnc", "serverPubJwk", "code", "codeHash", "error"])
+                    done += 1
+                    log("api key reveal done keyId=%s" % app.get("keyId"))
+            except Exception:
+                # CAS loss (another host claimed it) lands here too; that is fine.
+                continue
+    return done
+
 def process_api_key_deliveries():
     """Send a newly approved/regenerated secret key to the reseller's bot
     inbox exactly once (plaintext exists only in this DM, never in DB)."""
@@ -2605,19 +2868,25 @@ def process_api_key_deliveries():
         if not api_key:
             continue
         text = ("🔑 আপনার API key অ্যাপ্রুভ হয়েছে!\n\n"
-                "Key ID: " + str(app.get("keyId") or "") + "\n"
-                "API Key (secret):\n" + api_key + "\n\n"
-                "⚠️ এই key কাউকে দেবেন না। প্রোফাইল → 🔑 API Key থেকে "
-                "ডকুমেন্ট ফাইল ডাউনলোড করে ওই নিয়মে বট/ওয়েবসাইটে বসান। "
-                "অর্ডার হলেই আপনার ব্যালেন্স থেকে টাকা কেটে প্রোডাক্ট যাবে।")
+                "Key ID (ট্যাপ করলেই কপি হবে):\n<code>" + str(app.get("keyId") or "") + "</code>\n\n"
+                "API Key (secret, ট্যাপ করলেই কপি হবে):\n<code>" + api_key + "</code>\n\n"
+                "⚠️ এই key কাউকে দেবেন না। প্রোফাইল → 🔑 API Key বাটনে "
+                "key চেক/কপি আর ডকুমেন্ট ডাউনলোড/কপি করা যাবে।")
         try:
             # Claim first (CAS) so a second host can never re-send the key.
             fs_put("devstore_apiapps", app["id"], {"keyDelivered": True},
                    mask=["keyDelivered"], precondition_ut=app["_ut"])
         except Exception:
             continue
-        if send_buyer_text(tg, text):
+        if send_buyer_text(tg, text, parse_mode="HTML"):
             sent += 1
+            try:
+                send_buyer_document(tg, "marketnova-api-document.txt",
+                    _api_docs_text(app.get("keyId")).encode("utf-8"),
+                    "📄 API ডকুমেন্ট ফাইল — ডাউনলোড করে রাখুন",
+                    mime="text/plain")
+            except Exception:
+                log("api docs document send failed keyId=%s" % app.get("keyId"))
             log("api key delivered keyId=%s" % app.get("keyId"))
         else:
             try:
@@ -2639,6 +2908,7 @@ def full_cycle():
                      ("publish_catalog", publish_catalog),
                      ("sheet_sync", sheet_sync_all),
                      ("api_keys", process_api_key_deliveries),
+                     ("api_reveals", process_api_reveals),
                      ("api_requests", process_api_requests),
                      ("check_backup_request", check_backup_request),
                      ("backup", backup)]:

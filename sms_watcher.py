@@ -1691,6 +1691,143 @@ def _buyer_tg(o):
     user = fs_get("devstore_users", o.get("uid") or "") or {}
     return user.get("tgId") or ""
 
+# ---------- user bot-inbox notifications (2026-12-21) ----------
+# Owner audit: deposit submitted/approved/rejected notified ONLY admin/
+# group, never the user. Now every money/order event DMs the user at
+# once. CAS claim flag BEFORE send (local delivery_only + GitHub watcher
+# both run these; only the claimer sends, so no duplicates). Send fail
+# -> claim reverted, retried. Claim with no sent-mark for >180s (crash
+# window) is reclaimed and resent by the recovery scan.
+DEP_DM_SINCE = "2026-12-20T18:00:00+00:00"  # today 00:00 Dhaka: today's missed approvals still notify once, older stay silent
+
+def _claim_dm(col, doc, flag):
+    if doc.get(flag + "Sent"):
+        return False
+    if doc.get(flag) and not doc.get(flag + "At"):
+        return False  # legacy flag=True from before claim system = already sent
+    def _fresh_claim(d):
+        at = _parse_ts(d.get(flag + "At"))
+        if at is not None and at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return bool(d.get(flag) and at and
+                    (datetime.now(timezone.utc) - at).total_seconds() < 180)
+    if _fresh_claim(doc):
+        return False
+    for attempt in range(2):
+        try:
+            rows = fs_put(col, doc["id"],
+                          {flag: True,
+                           flag + "At": datetime.now(timezone.utc).isoformat()},
+                          mask=[flag, flag + "At"],
+                          precondition_ut=doc.get("_ut"))
+            if rows and isinstance(rows, list) and rows[0].get("updated_at"):
+                doc["_ut"] = rows[0]["updated_at"]
+            doc[flag] = True
+            return True
+        except Exception:
+            if attempt:
+                return False
+            fresh = fs_get(col, doc["id"], fresh=True)
+            if not fresh or fresh.get(flag + "Sent") or _fresh_claim(fresh):
+                return False
+            doc.update(fresh)
+    return False
+
+def _finish_dm(col, doc, flag, ok):
+    try:
+        fields = {flag: True, flag + "Sent": True} if ok else {flag: False}
+        rows = fs_put(col, doc["id"], fields, mask=list(fields))
+        if rows and isinstance(rows, list) and rows[0].get("updated_at"):
+            doc["_ut"] = rows[0]["updated_at"]
+        doc.update(fields)
+    except Exception as e:
+        log(f"dm finish mark failed {col}/{doc.get('id')} {flag}: {e}")
+
+def _send_claimed_dm(col, doc, flag, tg_id, text, parse_mode=None):
+    if not tg_id or not _claim_dm(col, doc, flag):
+        return False
+    ok = send_buyer_text(tg_id, text, parse_mode=parse_mode)
+    _finish_dm(col, doc, flag, ok)
+    if ok:
+        log(f"user DM sent {flag} {col}/{doc.get('id')}")
+    return ok
+
+def _dep_tg(d):
+    if d.get("tgId"):
+        return str(d["tgId"])
+    uid = str(d.get("uid") or "")
+    if uid.startswith("tg_") and uid[3:].isdigit():
+        return uid[3:]
+    user = fs_get("devstore_users", uid) or {}
+    return str(user.get("tgId") or "")
+
+def process_user_deposit_notifications(deposits=None):
+    """Deposit submitted -> user DM at once; approved/rejected -> user
+    DM at once (auto or manual). Decision DM replaces submitted DM if
+    the decision landed first, so messages never arrive out of order."""
+    if deposits is None:
+        deposits = []
+        for st in ("pending", "approved", "rejected"):
+            deposits += fs_query("devstore_deposits", [("status", st)],
+                                 None, limit=500)
+    since = _parse_ts(DEP_DM_SINCE)
+    sent = 0
+    for d in deposits or []:
+        if str(d.get("id") or "").startswith("test"):
+            continue
+        tg_id = _dep_tg(d)
+        if not tg_id:
+            continue
+        status = d.get("status")
+        method = METHOD_NAMES.get(d.get("method"), d.get("method") or "")
+        decided = _parse_ts(d.get("decidedAt"))
+        created = _parse_ts(d.get("createdAt"))
+        if status == "approved" and decided and decided >= since:
+            amt = d.get("approvedAmount", d.get("amount"))
+            bal_line = ""
+            try:
+                u = fs_get("devstore_users", d.get("uid") or "", fresh=True) or {}
+                if u.get("balance") is not None:
+                    bal_line = "\n💰 বর্তমান ব্যালেন্স: ৳%s" % _money(u["balance"])
+            except Exception:
+                pass
+            if _send_claimed_dm("devstore_deposits", d, "userDmApproved", tg_id,
+                    "✅ ডিপোজিট অ্যাপ্রুভ হয়েছে!\n"
+                    "💵 ব্যালেন্সে যোগ হয়েছে: ৳%s · %s\n"
+                    "🧾 TrxID: %s%s\n\n"
+                    "🛒 এখন স্টোর থেকে অর্ডার করতে পারবেন। নিচের বাটনে টিপ দিন।"
+                    % (_money(amt), method, d.get("txn") or "", bal_line)):
+                sent += 1
+        elif status == "rejected" and decided and decided >= since:
+            why = ("একই TrxID দুইবার জমা দেওয়া হয়েছে, তাই এইটা বাতিল হয়েছে।"
+                   if d.get("duplicateRejected") else
+                   "যাচাইয়ে মেলেনি, তাই এই ডিপোজিটটা বাতিল হয়েছে। "
+                   "টাকা পাঠিয়ে থাকলে সাপোর্টে যোগাযোগ করুন।")
+            if _send_claimed_dm("devstore_deposits", d, "userDmRejected", tg_id,
+                    "❌ ডিপোজিট বাতিল হয়েছে\n"
+                    "💵 পরিমাণ: ৳%s · %s\n🧾 TrxID: %s\n%s\n"
+                    "ব্যালেন্সে টাকা যোগ হয়নি।"
+                    % (_money(d.get("amount")), method, d.get("txn") or "", why)):
+                sent += 1
+        elif status == "pending" and created and created >= since:
+            if _send_claimed_dm("devstore_deposits", d, "userDmSubmitted", tg_id,
+                    "💰 ডিপোজিট রিকোয়েস্ট পেয়েছি!\n"
+                    "💵 পরিমাণ: ৳%s · %s\n🧾 TrxID: %s\n\n"
+                    "⏳ যাচাই হচ্ছে, একটু অপেক্ষা করুন। অ্যাপ্রুভ হলেই "
+                    "এই বটেই সাথে সাথে জানিয়ে দেব আর টাকা ব্যালেন্সে যোগ হবে।"
+                    % (_money(d.get("amount")), method, d.get("txn") or "")):
+                sent += 1
+    return sent
+
+_dep_dm_wm = [DEP_DM_SINCE]
+def process_user_deposit_notifications_recent():
+    """Instant path: only deposits changed since last poll (~2s)."""
+    rows = fs_recent_full("devstore_deposits", _dep_dm_wm[0], limit=100)
+    if rows:
+        process_user_deposit_notifications(rows)
+        _dep_dm_wm[0] = max(r["_ut"] for r in rows)
+    return len(rows)
+
 def process_buyer_notifications(orders=None):
     """After order, product/news goes to buyer's bot inbox for ALL types.
     Guest without Telegram ID: delivery stays in history only."""
@@ -1704,7 +1841,8 @@ def process_buyer_notifications(orders=None):
         kind, option, status = o.get("kind"), o.get("option"), o.get("status")
         # Coding file: send the actual file to buyer inbox.
         if kind != "sell" and option == "file" and status in ("delivered", "done") \
-                and not o.get("buyerDmSent") and _recent(o.get("createdAt")):
+                and not o.get("buyerDmSentSent") and _recent(o.get("createdAt")) \
+                and _claim_dm("devstore_orders", o, "buyerDmSent"):
             ok = False
             f = fs_get("devstore_files", o.get("productId") or "") or {}
             try:
@@ -1727,23 +1865,36 @@ def process_buyer_notifications(orders=None):
                 ok = send_buyer_text(tg_id,
                     "✅ ডেলিভারি হয়েছে\n" + "\n".join(order_summary_lines(o)) + STORE_NOTE)
             if ok:
-                _mark_async("devstore_orders", o["id"], {"buyerDmSent": True})
+                _finish_dm("devstore_orders", o, "buyerDmSent", True)
                 log(f"buyer file DM sent {o['id']}")
+            else:
+                _finish_dm("devstore_orders", o, "buyerDmSent", False)
         # Order placed (ALL types): pieces/price/total + wait, at once.
-        if status != "rejected" and not o.get("buyerDmOrderPlaced") \
+        # Fresh-status guard: instant orders can deliver BEFORE this DM;
+        # a late "অপেক্ষা করুন" after the accounts is a mistake, skip it
+        # (delivery message itself is the confirmation then).
+        if status in ("pending", "pending-delivery", "pending-live") \
+                and not o.get("buyerDmOrderPlacedSent") \
                 and not o.get("buyerDmReceived") \
                 and _parse_ts(o.get("createdAt")) \
                 and _parse_ts(o.get("createdAt")) >= _parse_ts(ORDER_DM_SINCE):
-            if send_buyer_text(tg_id,
-                    "🛒 অর্ডার হয়ে গেছে!\n"
-                    + "\n".join(order_summary_lines(o))
-                    + "\n\n⏳ অপেক্ষা করুন, ডেলিভারি দেওয়া হচ্ছে।"
-                    + "\n📩 প্রোডাক্ট এই বটের ইনবক্সেই পাবেন।" + STORE_NOTE):
-                _mark_async("devstore_orders", o["id"],
-                            {"buyerDmOrderPlaced": True, "buyerDmReceived": True})
-                log(f"buyer order-placed DM sent {o['id']}")
+            fresh_o = fs_get("devstore_orders", o["id"], fresh=True) or o
+            if fresh_o.get("status") in ("pending", "pending-delivery", "pending-live") \
+                    and not fresh_o.get("buyerDmOrderPlacedSent"):
+                o.update(fresh_o)
+                if _send_claimed_dm("devstore_orders", o, "buyerDmOrderPlaced", tg_id,
+                        "🛒 অর্ডার হয়ে গেছে!\n"
+                        + "\n".join(order_summary_lines(o))
+                        + "\n\n⏳ অপেক্ষা করুন, ডেলিভারি দেওয়া হচ্ছে।"
+                        + "\n📩 প্রোডাক্ট এই বটের ইনবক্সেই পাবেন।" + STORE_NOTE):
+                    try:
+                        fs_put("devstore_orders", o["id"],
+                               {"buyerDmReceived": True},
+                               mask=["buyerDmReceived"])
+                    except Exception:
+                        pass
         # Hosted delivery done: message + links to buyer inbox.
-        if option == "host" and status == "done" and not o.get("buyerDmDelivered") \
+        if option == "host" and status == "done" and not o.get("buyerDmDeliveredSent") \
                 and _recent(o.get("deliveredAt") or o.get("createdAt")):
             import html as _html
             lines = ["✅ ডেলিভারি হয়েছে"] + order_summary_lines(o)
@@ -1756,19 +1907,16 @@ def process_buyer_notifications(orders=None):
             if o.get("adminLink"):
                 lines.append("\n🔐 অ্যাডমিন লিংক (এক টিপে কপি):\n<code>%s</code>"
                              % _html.escape(o["adminLink"]))
-            if send_buyer_text(tg_id, "\n".join(lines) + STORE_NOTE,
-                               parse_mode="HTML"):
-                _mark_async("devstore_orders", o["id"], {"buyerDmDelivered": True})
-                log(f"buyer hosted-delivery DM sent {o['id']}")
-        # Rejected/refunded (hosted/manual): tell buyer, money back.
-        if status == "rejected" and option in ("host", "manual") \
-                and not o.get("buyerDmRejected") and _recent(o.get("createdAt")):
-            if send_buyer_text(tg_id,
+            _send_claimed_dm("devstore_orders", o, "buyerDmDelivered", tg_id,
+                             "\n".join(lines) + STORE_NOTE, parse_mode="HTML")
+        # Rejected/refunded (ALL types incl. instant stock-short):
+        # tell buyer at once, money back.
+        if status == "rejected" and not o.get("buyerDmRejectedSent") \
+                and _recent(o.get("createdAt")):
+            _send_claimed_dm("devstore_orders", o, "buyerDmRejected", tg_id,
                     "❌ অর্ডার বাতিল হয়েছে\n📦 %s\n%s\n"
                     "টাকা ব্যালেন্সে ফেরত দেওয়া হয়েছে।"
-                    % (title, o.get("deliveryMsg") or "") + STORE_NOTE):
-                _mark_async("devstore_orders", o["id"], {"buyerDmRejected": True})
-                log(f"buyer rejected DM sent {o['id']}")
+                    % (title, o.get("deliveryMsg") or "") + STORE_NOTE)
 
 
 _STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -2296,6 +2444,10 @@ def notify_events():
 
 def notify_loop():
     while True:
+        try:
+            process_user_deposit_notifications_recent()
+        except Exception:
+            log("user deposit DM error:\n" + traceback.format_exc())
         try:
             notify_events()
         except Exception:
@@ -2999,6 +3151,7 @@ def full_cycle():
     """Orders, notifications, heartbeat, voice, backup — every 5 minutes,
     each step isolated so one failure blocks nothing else."""
     for name, fn in [("heartbeat", heartbeat),
+                     ("user_deposit_dms", process_user_deposit_notifications),
                      ("notify_manual_approvals", notify_manual_approvals),
                      ("notify_hosted_orders", notify_hosted_orders),
                      ("process_sell_orders", lambda: _locked_delivery(process_sell_orders)),

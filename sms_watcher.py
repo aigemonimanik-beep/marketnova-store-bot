@@ -2449,6 +2449,11 @@ def notify_loop():
         except Exception:
             log("user deposit DM error:\n" + traceback.format_exc())
         try:
+            process_api_reveal_validations()
+            process_api_key_deliveries()
+        except Exception:
+            log("api notify loop error:\n" + traceback.format_exc())
+        try:
             notify_events()
         except Exception:
             log("notify loop error:\n" + traceback.format_exc())
@@ -2467,9 +2472,9 @@ def notify_loop():
 # request can never charge twice. Runs only where STOCK_KEY exists
 # (local delivery_only every cycle; GitHub watcher without key = no-op,
 # requests stay pending until the key host processes them).
-API_RATE_PER_MIN = 30
-API_RATE_PER_DAY = 500
-API_MAX_QTY = 500
+API_RATE_PER_MIN = 0  # unlimited use: balance + stock are the only limits
+API_RATE_PER_DAY = 0
+API_MAX_QTY = 0
 
 def _api_result_enc(api_key, obj):
     key = hashlib.sha256(str(api_key).encode()).digest()
@@ -2481,9 +2486,14 @@ def _api_result_enc(api_key, obj):
                               base64.b64encode(cipher).decode())
 
 def _api_canonical(req):
-    return "|".join([str(req.get("action") or ""), str(req.get("productId") or ""),
-                     str(int(req.get("qty") or 1)), str(req.get("planLabel") or ""),
-                     str(int(req.get("ts") or 0)), str(req.get("requestId") or "")])
+    base=[str(req.get("action") or ""), str(req.get("productId") or ""),
+          str(int(req.get("qty") or 1)), str(req.get("planLabel") or ""),
+          str(int(req.get("ts") or 0)), str(req.get("requestId") or "")]
+    if int(req.get("v") or 1)>=2:
+        details=json.dumps(req.get("buyerDetails") or [],ensure_ascii=False,sort_keys=True,separators=(",",":"))
+        base += [str(req.get("option") or ""),str(req.get("orderId") or ""),
+                 hashlib.sha256(details.encode()).hexdigest()]
+    return "|".join(base)
 
 def _api_finish(req, status, fields):
     data = {"status": status,
@@ -2495,33 +2505,10 @@ def _api_finish(req, status, fields):
         log("api finish save failed %s:\n%s" % (req.get("id"), traceback.format_exc()))
 
 def _api_rate_ok(app):
-    """Per-key rate limit stored on the application doc (CAS update)."""
-    now = time.time()
-    day = datetime.now(Dhaka).strftime("%Y-%m-%d")
-    for _ in range(4):
-        fresh = fs_get("devstore_apiapps", app["id"], fresh=True)
-        if not fresh:
-            return False
-        win = float(fresh.get("rateWindow") or 0)
-        cnt = int(fresh.get("rateCount") or 0)
-        if now - win >= 60:
-            win, cnt = now, 0
-        dcnt = int(fresh.get("dayCount") or 0) if fresh.get("dayKey") == day else 0
-        if cnt >= API_RATE_PER_MIN or dcnt >= API_RATE_PER_DAY:
-            return False
-        try:
-            fs_put("devstore_apiapps", app["id"],
-                   {"rateWindow": win, "rateCount": cnt + 1,
-                    "dayKey": day, "dayCount": dcnt + 1,
-                    "lastUsedAt": datetime.now(timezone.utc).isoformat()},
-                   mask=["rateWindow", "rateCount", "dayKey", "dayCount", "lastUsedAt"],
-                   precondition_ut=fresh["_ut"])
-            return True
-        except Exception:
-            continue
-    return False
+    """Unlimited API use: balance + stock are the only limits."""
+    return True
 
-def _api_plan_reserve(prod, plan_label, qty):
+def _api_plan_reserve(prod, plan_label, qty, collection="devstore_sellproducts"):
     """Decrement per-plan stock if the plan has its own stock.
     Returns (plan_idx, reserved_bool) or raises ValueError('out_of_stock')."""
     plans = [dict(x) if isinstance(x, dict) else x for x in (prod.get("plans") or [])]
@@ -2544,7 +2531,7 @@ def _api_plan_reserve(prod, plan_label, qty):
         return i, False, price
     # CAS decrement on the product doc
     for _ in range(5):
-        fresh = fs_get("devstore_sellproducts", prod["id"], fresh=True)
+        fresh = fs_get(collection, prod["id"], fresh=True)
         fplans = [dict(x) if isinstance(x, dict) else x
                   for x in (fresh.get("plans") or [])]
         if i >= len(fplans) or str(fplans[i].get("label") or "") != str(plan.get("label") or ""):
@@ -2556,7 +2543,7 @@ def _api_plan_reserve(prod, plan_label, qty):
             raise ValueError("out_of_stock")
         fplans[i]["stock"] = int(cur) - qty
         try:
-            fs_put("devstore_sellproducts", prod["id"], {"plans": fplans},
+            fs_put(collection, prod["id"], {"plans": fplans},
                    mask=["plans"], precondition_ut=fresh["_ut"])
             return i, True, price
         except Exception:
@@ -2572,13 +2559,161 @@ def _api_restore_pieces(product_id, enc_pieces):
     _sheet_unrecord_sold(product_id, enc_pieces)
     recount_stock(product_id)
 
+def _api_buyer_details(req, prod):
+    raw=req.get("buyerDetails") or []
+    vals={}
+    if isinstance(raw,dict):
+        vals={str(k):str(v) for k,v in raw.items()}
+        raw=[{"label":k,"value":v} for k,v in raw.items()]
+    out=[]
+    for x in raw if isinstance(raw,list) else []:
+        if isinstance(x,dict) and str(x.get("label") or "").strip():
+            out.append({"key":str(x.get("key") or "custom"),"label":str(x["label"]).strip(),"value":str(x.get("value") or "")})
+            vals[str(x["label"]).strip()]=str(x.get("value") or "")
+            if x.get("key"): vals[str(x["key"])]=str(x.get("value") or "")
+    fields=[x for x in (prod.get("buyerFields") or []) if isinstance(x,dict) and str(x.get("label") or "").strip()]
+    if fields:
+        out=[]
+        for f in fields:
+            v=vals.get(str(f.get("key") or "")) or vals.get(str(f.get("label")).strip()) or ""
+            if not str(v).strip(): raise ValueError("buyer_details_required:"+str(f.get("label")))
+            out.append({"key":str(f.get("key") or "custom"),"label":str(f["label"]).strip(),"value":str(v)})
+    return out
+
+def _api_manual_reserve(product_id,qty):
+    for _ in range(6):
+        fresh=fs_get("devstore_sellproducts",product_id,fresh=True)
+        if not fresh: raise ValueError("product_not_found")
+        cur=int(fresh.get("manualStock") or 0)
+        if cur<qty: raise ValueError("out_of_stock")
+        try:
+            fs_put("devstore_sellproducts",product_id,{"manualStock":cur-qty},mask=["manualStock"],precondition_ut=fresh["_ut"])
+            return cur-qty
+        except Exception: continue
+    raise ValueError("busy_retry")
+
+def _api_manual_restore(product_id,qty):
+    for _ in range(6):
+        fresh=fs_get("devstore_sellproducts",product_id,fresh=True)
+        if not fresh: return
+        try:
+            fs_put("devstore_sellproducts",product_id,{"manualStock":int(fresh.get("manualStock") or 0)+qty},mask=["manualStock"],precondition_ut=fresh["_ut"]); return
+        except Exception: continue
+
+def _api_order_base(app,prod,req,oid,total,balance_after,unit,plan_idx,plan_reserved,details):
+    user=fs_get("devstore_users",app["id"]) or {}
+    return {"uid":app["id"],"userName":user.get("name") or app.get("name") or "",
+      "tgId":user.get("tgId") or app.get("tgId") or "","productId":prod["id"],
+      "title":prod.get("title") or "","qty":int(req.get("qty") or 1),
+      "unitPrice":unit,"price":total,"planLabel":str(req.get("planLabel") or ""),
+      "planPrice":unit if plan_idx>=0 else 0,"planIdx":plan_idx,
+      "planStockUsed":bool(plan_reserved),"balanceAfter":balance_after,
+      "buyerInfo":details,"buyerDetails":details,"buyerDocs":[],
+      "groupNotified":False,"deliveryText":"","deliveryItems":[],"deliveryItemsEnc":[],
+      "botSent":False,"apiOrder":True,"apiKeyId":app.get("keyId") or "",
+      "apiRequestId":req.get("requestId") or "","liveLink":"","userLink":"",
+      "adminLink":"","deliveryMsg":"","createdAt":datetime.now(timezone.utc).isoformat()}
+
+def _api_count_order(app,total):
+    try:
+        fresh=fs_get("devstore_apiapps",app["id"],fresh=True) or app
+        fs_put("devstore_apiapps",app["id"],{"totalOrders":int(fresh.get("totalOrders") or 0)+1,
+          "totalSpent":round(float(fresh.get("totalSpent") or 0)+total,2)},mask=["totalOrders","totalSpent"])
+    except Exception: pass
+
+def _api_manual_buy(app,req,prod=None):
+    product_id=str(req.get("productId") or ""); qty=int(req.get("qty") or 0)
+    if qty<1: raise ValueError("bad_qty")
+    prod=prod or fs_get("devstore_sellproducts",product_id,fresh=True)
+    if not prod or prod.get("active") is False: raise ValueError("product_not_found")
+    min_qty=max(1,int(prod.get("minQty") or 1))
+    if qty<min_qty: raise ValueError("below_min_qty")
+    details=_api_buyer_details(req,prod)
+    plan_idx,plan_reserved,unit=_api_plan_reserve(prod,req.get("planLabel"),qty)
+    total=round(unit*qty,2)
+    def undo_plan():
+        if plan_reserved: _restore_plan_stock({"productId":product_id,"planIdx":plan_idx,"planLabel":req.get("planLabel")},qty)
+    if total<=0: undo_plan(); raise ValueError("bad_price")
+    try: _api_manual_reserve(product_id,qty)
+    except Exception: undo_plan(); raise
+    oid="ord_api_"+uuid.uuid4().hex[:14]
+    try: balance_after=change_balance(app["id"],-total,False,reason="api-manual-purchase",ref=oid)
+    except Exception:
+        _api_manual_restore(product_id,qty); undo_plan(); raise ValueError("insufficient_balance")
+    order=_api_order_base(app,prod,req,oid,total,balance_after,unit,plan_idx,plan_reserved,details)
+    order.update({"option":"manual","kind":"sell","deliveryFmt":"","status":"pending-delivery","ptype":"other"})
+    try: fs_put("devstore_orders",oid,order)
+    except Exception:
+        change_balance(app["id"],total,True,reason="refund",ref=oid)
+        _api_manual_restore(product_id,qty); undo_plan(); raise ValueError("order_failed_retry")
+    _api_count_order(app,total)
+    return {"ok":True,"orderId":oid,"productId":product_id,"title":prod.get("title") or "",
+      "qty":qty,"unitPrice":unit,"total":total,"balanceAfter":balance_after,
+      "status":"pending-manual","delivery":"manual","items":[]}
+
+def _api_dev_buy(app,req):
+    product_id=str(req.get("productId") or "")
+    prod=fs_get("devstore_products",product_id,fresh=True)
+    if not prod or prod.get("active") is False: raise ValueError("product_not_found")
+    option=str(req.get("option") or ("file" if prod.get("hasFile") else "host")).lower()
+    if option not in ("file","host"): raise ValueError("bad_option")
+    if option=="file" and not prod.get("hasFile"): raise ValueError("file_not_available")
+    details=_api_buyer_details(req,prod)
+    plan_idx,plan_reserved,unit=_api_plan_reserve(prod,req.get("planLabel"),1,"devstore_products")
+    if plan_idx<0:
+        unit=round(float(prod.get("priceHost" if option=="host" else "priceFile") or 0),2)
+    total=unit
+    def undo_plan():
+        if plan_reserved:
+            # restore in dev collection
+            for _ in range(5):
+                fresh=fs_get("devstore_products",product_id,fresh=True); plans=[dict(x) if isinstance(x,dict) else x for x in (fresh.get("plans") or [])]
+                if plan_idx>=len(plans): return
+                plans[plan_idx]["stock"]=int(plans[plan_idx].get("stock") or 0)+1
+                try: fs_put("devstore_products",product_id,{"plans":plans},mask=["plans"],precondition_ut=fresh["_ut"]); return
+                except Exception: continue
+    if total<=0: undo_plan(); raise ValueError("bad_price")
+    oid="ord_api_"+uuid.uuid4().hex[:14]
+    try: balance_after=change_balance(app["id"],-total,False,reason="api-purchase",ref=oid)
+    except Exception: undo_plan(); raise ValueError("insufficient_balance")
+    req1=dict(req); req1["qty"]=1
+    order=_api_order_base(app,prod,req1,oid,total,balance_after,unit,plan_idx,plan_reserved,details)
+    order.update({"option":option,"kind":"dev","deliveryFmt":"api" if option=="file" else "",
+      "status":"pending-live" if option=="host" else "delivered","ptype":str(prod.get("type") or "other"),
+      "botSent":option=="file"})
+    if option=="file": order["deliveredAt"]=datetime.now(timezone.utc).isoformat()
+    try: fs_put("devstore_orders",oid,order)
+    except Exception:
+        change_balance(app["id"],total,True,reason="refund",ref=oid); undo_plan(); raise ValueError("order_failed_retry")
+    _api_count_order(app,total)
+    return {"ok":True,"orderId":oid,"productId":product_id,"title":prod.get("title") or "",
+      "qty":1,"unitPrice":unit,"total":total,"balanceAfter":balance_after,
+      "status":order["status"],"delivery":option,"fileName":prod.get("fileName") or "",
+      "items":[],"note":"coding file bot inbox-e jabe" if option=="file" else "hosted delivery admin korbe, order_status diye check korun"}
+
+def _api_order_status(app,req):
+    oid=str(req.get("orderId") or req.get("productId") or "")
+    o=fs_get("devstore_orders",oid,fresh=True)
+    if not o or o.get("uid")!=app["id"]: raise ValueError("order_not_found")
+    items=[]
+    if o.get("status") in ("delivered","done") and o.get("deliveryItemsEnc"):
+        items=[decrypt_piece(x) for x in o.get("deliveryItemsEnc") or []]
+    return {"ok":True,"orderId":oid,"productId":o.get("productId") or "","title":o.get("title") or "",
+      "qty":o.get("qty") or 1,"total":o.get("price") or 0,"status":o.get("status") or "",
+      "option":o.get("option") or "","items":items,"deliveryText":o.get("deliveryText") or "",
+      "deliveryMsg":o.get("deliveryMsg") or "","userLink":o.get("userLink") or o.get("liveLink") or "",
+      "adminLink":o.get("adminLink") or ""}
+
+
 def _api_buy(app, req, api_key):
     product_id = str(req.get("productId") or "")
     qty = int(req.get("qty") or 0)
-    if qty < 1 or qty > API_MAX_QTY:
+    if qty < 1:
         raise ValueError("bad_qty")
     prod = fs_get("devstore_sellproducts", product_id, fresh=True)
-    if not prod or prod.get("active") is False:
+    if not prod:
+        return _api_dev_buy(app, req)
+    if prod.get("active") is False:
         raise ValueError("product_not_found")
     min_qty = int(prod.get("minQty") or 0)
     if min_qty < 1:
@@ -2591,8 +2726,12 @@ def _api_buy(app, req, api_key):
         raise ValueError("below_min_qty")
     sheet_stock = max(0, int(prod.get("stockCount") or 0))
     if qty > sheet_stock:
-        # Manual-pool stock is hand-delivered by admin; API is instant only.
+        # Automatic stock short -> manual product order (admin hand-delivers),
+        # so one buy call works for automatic + manual products.
+        if int(prod.get("manualStock") or 0) >= qty:
+            return _api_manual_buy(app, req, prod)
         raise ValueError("out_of_stock")
+    details = _api_buyer_details(req, prod)
     plan_idx, plan_reserved, unit = _api_plan_reserve(
         prod, req.get("planLabel"), qty)
     total = round(unit * qty, 2)
@@ -2634,7 +2773,7 @@ def _api_buy(app, req, api_key):
              "planLabel": str(req.get("planLabel") or ""), "planPrice": unit if plan_idx >= 0 else 0,
              "planIdx": plan_idx, "planStockUsed": bool(plan_reserved),
              "deliveryFmt": "api", "balanceAfter": balance_after,
-             "status": "delivered", "buyerInfo": [], "buyerDetails": [],
+             "status": "delivered", "buyerInfo": details, "buyerDetails": details,
              "buyerDocs": [], "groupNotified": False, "deliveryText": "",
              "deliveryItems": [], "deliveryItemsEnc": enc, "botSent": True,
              "apiOrder": True, "apiKeyId": app.get("keyId") or "",
@@ -2659,20 +2798,35 @@ def _api_buy(app, req, api_key):
             "total": total, "balanceAfter": balance_after, "items": items}
 
 def _api_products():
-    out = []
+    out=[]
     for p in fs_list("devstore_sellproducts"):
-        if p.get("active") is False:
-            continue
-        plans = [{"label": str(x.get("label")), "price": round(float(x.get("price") or 0), 2),
-                  "stock": (None if x.get("stock") in (None, "") else int(x.get("stock") or 0))}
-                 for x in (p.get("plans") or [])
-                 if isinstance(x, dict) and str(x.get("label") or "").strip()
-                 and float(x.get("price") or 0) > 0]
-        out.append({"id": p["id"], "title": p.get("title") or "",
-                    "price": round(float(p.get("priceFile") or 0), 2),
-                    "stock": max(0, int(p.get("stockCount") or 0)),
-                    "minQty": int(p.get("minQty") or 1), "plans": plans})
-    return {"ok": True, "products": out}
+        if p.get("active") is False: continue
+        plans=[{"label":str(x.get("label")),"price":round(float(x.get("price") or 0),2),
+                "stock":(None if x.get("stock") in (None,"") else int(x.get("stock") or 0))}
+               for x in (p.get("plans") or []) if isinstance(x,dict)
+               and str(x.get("label") or "").strip() and float(x.get("price") or 0)>0]
+        auto=max(0,int(p.get("stockCount") or 0)); manual=max(0,int(p.get("manualStock") or 0))
+        out.append({"id":p["id"],"kind":"sell","title":p.get("title") or "",
+          "price":round(float(p.get("priceFile") or 0),2),"stock":auto+manual,
+          "automaticStock":auto,"manualStock":manual,
+          "delivery":"automatic" if auto else ("manual" if manual else "out_of_stock"),
+          "minQty":max(1,int(p.get("minQty") or 1)),"plans":plans,
+          "buyerFields":[{"key":str(x.get("key") or "custom"),"label":str(x.get("label"))}
+                         for x in (p.get("buyerFields") or []) if isinstance(x,dict) and x.get("label")]})
+    dev=[]
+    for p in fs_list("devstore_products"):
+        if p.get("active") is False: continue
+        plans=[{"label":str(x.get("label")),"price":round(float(x.get("price") or 0),2),
+                "stock":(None if x.get("stock") in (None,"") else int(x.get("stock") or 0))}
+               for x in (p.get("plans") or []) if isinstance(x,dict)
+               and str(x.get("label") or "").strip() and float(x.get("price") or 0)>0]
+        dev.append({"id":p["id"],"kind":"dev","type":p.get("type") or "",
+          "title":p.get("title") or "","priceFile":round(float(p.get("priceFile") or 0),2),
+          "priceHost":round(float(p.get("priceHost") or 0),2),"hasFile":bool(p.get("hasFile")),
+          "fileName":p.get("fileName") or "","plans":plans,
+          "buyerFields":[{"key":str(x.get("key") or "custom"),"label":str(x.get("label"))}
+                         for x in (p.get("buyerFields") or []) if isinstance(x,dict) and x.get("label")]})
+    return {"ok":True,"products":out,"developerProducts":dev}
 
 def process_api_requests():
     if not stock_key():
@@ -2712,11 +2866,15 @@ def process_api_requests():
                               hashlib.sha256).hexdigest()
             if not hmac.compare_digest(expect, str(req.get("signature") or "")):
                 raise ValueError("bad_signature")
-            if not _api_rate_ok(app):
-                raise ValueError("rate_limited")
             action = str(req.get("action") or "")
             if action == "buy":
                 result = _api_buy(app, req, api_key)
+            elif action == "manual_buy":
+                result = _api_manual_buy(app, req)
+            elif action == "developer_buy":
+                result = _api_dev_buy(app, req)
+            elif action == "order_status":
+                result = _api_order_status(app, req)
             elif action == "products":
                 result = _api_products()
             elif action == "balance":
@@ -2799,75 +2957,122 @@ def _api_docs_text(key_id):
         pub = _fs.KEY or ""
     except Exception:
         pub = ""
-    return "\n".join([
-        "MarketNova Store — Reseller API Document",
-        "=========================================",
-        "Key ID (public): " + str(key_id or ""),
-        "API Key (secret): প্রোফাইল → 🔑 API Key বাটনে চেক/কপি করা যাবে, বটের ইনবক্সেও পাঠানো হয়েছে। কাউকে দেবেন না, কোডে সরাসরি লিখবেন না — environment variable-এ রাখুন।",
-        "",
-        "কীভাবে কাজ করে:",
-        "1) আপনার বট/ওয়েবসাইট/মিনি অ্যাপ থেকে নিচের ঠিকানায় একটা request পাঠান।",
-        "2) সিস্টেম যাচাই করে স্টক থেকে সিরিয়াল অনুযায়ী প্রোডাক্ট দেয়।",
-        "3) উত্তর encrypted থাকে — শুধু আপনার API key দিয়েই খোলা যায়।",
-        "",
-        "ঠিকানা (Supabase REST):",
-        "POST https://vnlqhfikobekmbvoefup.supabase.co/rest/v1/devstore_docs",
-        "Headers: apikey: <publishable key নিচে>, Authorization: Bearer <publishable key>, Content-Type: application/json, Prefer: resolution=merge-duplicates",
-        "Publishable key: " + pub,
-        "",
-        "Request body (JSON):",
-        '{"collection":"devstore_apirequests","id":"<keyId>_<requestId>","data":{',
-        '  "keyId":"' + str(key_id or "") + '", "requestId":"আপনার নিজের unique id (একই অর্ডারে আবার পাঠালে একই requestId রাখুন — দুইবার অর্ডার হবে না)",',
-        '  "action":"buy | products | balance", "productId":"sellprod_...", "qty":1, "planLabel":"",',
-        '  "ts": <unix seconds>, "signature":"<hmac hex>", "status":"pending"}}',
-        "",
-        "Signature: HMAC-SHA256(apiKey, action|productId|qty|planLabel|ts|requestId) — hex লেখা।",
-        "ts এখনকার সময়ের ১০ মিনিটের মধ্যে হতে হবে।",
-        "",
-        "উত্তর পড়ুন:",
-        "GET .../devstore_docs?select=data&collection=eq.devstore_apirequests&id=eq.<keyId>_<requestId>",
-        "status done হলে data.resultEnc খুলুন: key = SHA256(apiKey), ফরম্যাট api1:<nonce b64>:<tag b64>:<cipher b64>,",
-        "cipher = plain XOR SHA256(key+nonce+counter32be) stream, tag = HMAC-SHA256(key, nonce+cipher)-এর প্রথম 16 byte (b64)।",
-        "খুললে JSON পাবেন: buy হলে {ok,orderId,productId,title,qty,unitPrice,total,balanceAfter,items:[...]}",
-        "products হলে {ok,products:[{id,title,price,stock,minQty,plans}]} — balance হলে {ok,balance}।",
-        "status error হলে data.error-এ কারণ থাকবে (insufficient_balance / out_of_stock / rate_limited ইত্যাদি)।",
-        "",
-        "সীমা: মিনিটে ৩০ request, দিনে ৫০০ request, এক অর্ডারে সর্বোচ্চ ৫০০ পিস।",
-        "শুধু অটোমেটিক (শিট) স্টকের প্রোডাক্ট API-তে যাবে; ম্যানুয়াল স্টক API-তে যাবে না।",
-        "",
-        "Python উদাহরণ:",
-        "import hashlib, hmac, json, time, uuid, requests, base64",
-        "KEY_ID='" + str(key_id or "") + "'",
-        "API_KEY='...' # প্রোফাইল/বটের ইনবক্সে পাওয়া secret key",
+    return chr(10).join([
+        'MarketNova Store — Reseller API Document (Coding)',
+        '================================================',
+        'Key ID (public): "+str(key_id or "")+"',
+        'API Key (secret): প্রোফাইল → 🔑 API Key থেকে কপি করুন। বটের ইনবক্সেও পাঠানো হয়েছে।',
+        'গুরুত্বপূর্ণ: secret key ওয়েবসাইট/মিনি অ্যাপের frontend কোডে রাখবেন না। নিজের bot/server/backend থেকে API call করুন, key environment variable-এ রাখুন।',
+        '',
+        'কী কী করা যাবে (সব control কোড দিয়ে):',
+        '1) products  — সব automatic + manual sell product এবং developer product (coding file/hosted) list, দাম, stock, plan, buyerFields দেখা।',
+        '2) balance   — নিজের store balance দেখা।',
+        '3) buy       — automatic stock থাকলে সাথে সাথে items; automatic না থাকলে manual stock থাকলে manual order (admin হাতে delivery দেবে)। Developer product id দিলেও buy কাজ করবে।',
+        '4) manual_buy— manual stock product-এর order; balance কাটবে, manual stock কমবে, admin bot-এ খবর যাবে, delivery হলে buyer bot inbox-এ যাবে।',
+        '5) developer_buy — coding file (option=file, file buyer bot inbox-এ) অথবা hosted/live (option=host, admin setup করবে)।',
+        '6) order_status — manual/hosted order-এর অবস্থা, delivery হলে items/text/link দেখা।',
+        'ব্যবহারের কোনো fixed limit নেই: balance আর stock থাকলেই order হবে। একই requestId আবার পাঠালে দুইবার টাকা কাটবে না (idempotent)।',
+        '',
+        'Endpoint:',
+        'POST https://vnlqhfikobekmbvoefup.supabase.co/rest/v1/devstore_docs',
+        'Headers: apikey + Authorization Bearer = publishable key, Content-Type application/json, Prefer resolution=merge-duplicates',
+        'Publishable key: "+pub+"',
+        '',
+        'Request JSON:',
+        '{"collection":"devstore_apirequests","id":"<KEY_ID>_<requestId>","data":{',
+        ' "v":2,"keyId":"<KEY_ID>","requestId":"unique-id","action":"buy","productId":"sellprod_...","qty":1,',
+        ' "planLabel":"","option":"","orderId":"","buyerDetails":[],"ts":<unix seconds>,',
+        ' "signature":"<hmac hex>","status":"pending"}}',
+        'buyerDetails: product-এর buyerFields থাকলে সব দিতে হবে, যেমন [{"key":"gmail","label":"জিমেল অ্যাড্রেস","value":"a@gmail.com"}] অথবা {"gmail":"a@gmail.com"}।',
+        'Signature (v2): HMAC-SHA256(API_KEY, action|productId|qty|planLabel|ts|requestId|option|orderId|SHA256(JSON buyerDetails sorted)) hex।',
+        'ts এখনকার সময়ের ১০ মিনিটের মধ্যে হতে হবে।',
+        '',
+        'Result পড়া:',
+        'GET .../devstore_docs?select=data&collection=eq.devstore_apirequests&id=eq.<KEY_ID>_<requestId>',
+        'status=done হলে data.resultEnc খুলুন (নিচের code-এ open_result আছে)। status=error হলে data.error দেখুন, টাকা কাটবে না।',
+        'buy automatic result: {ok,orderId,title,qty,unitPrice,total,balanceAfter,items:[...]}',
+        'manual result: {ok,orderId,status:pending-manual,total,balanceAfter} — পরে order_status call করুন।',
+        'products result: {ok,products:[{id,title,price,stock,automaticStock,manualStock,delivery,minQty,plans,buyerFields}],developerProducts:[...]}',
+        '',
+        '================ Python complete code ================',
+        'import os,hashlib,hmac,json,time,uuid,base64,requests',
+        "KEY_ID=os.environ['MARKETNOVA_KEY_ID']",
+        "API_KEY=os.environ['MARKETNOVA_API_KEY']",
         "SB='https://vnlqhfikobekmbvoefup.supabase.co/rest/v1/devstore_docs'",
-        "PUB='" + pub + "'",
+        'PUB=\'"+pub+"\'',
         "H={'apikey':PUB,'Authorization':'Bearer '+PUB,'Content-Type':'application/json'}",
-        "def call(action, product_id='', qty=1, plan=''):",
-        "    rid=uuid.uuid4().hex[:16]; ts=int(time.time())",
-        "    msg=f'{action}|{product_id}|{qty}|{plan}|{ts}|{rid}'",
-        "    sig=hmac.new(API_KEY.encode(), msg.encode(), hashlib.sha256).hexdigest()",
-        "    doc={'collection':'devstore_apirequests','id':f'{KEY_ID}_{rid}',",
-        "         'data':{'keyId':KEY_ID,'requestId':rid,'action':action,'productId':product_id,",
-        "                 'qty':qty,'planLabel':plan,'ts':ts,'signature':sig,'status':'pending'}}",
-        "    requests.post(SB, headers={**H,'Prefer':'resolution=merge-duplicates'}, json=doc)",
-        "    for _ in range(60):",
-        "        r=requests.get(SB, headers=H, params={'select':'data','collection':'eq.devstore_apirequests','id':'eq.'+doc['id']}).json()",
-        "        d=r[0]['data'] if r else {}",
-        "        if d.get('status') in ('done','error'): return d",
-        "        time.sleep(1)",
-        "def open_result(enc):",
-        "    _,nonce_b64,tag,cipher_b64=enc.split(':',3)",
-        "    key=hashlib.sha256(API_KEY.encode()).digest()",
-        "    nonce=base64.b64decode(nonce_b64); cipher=base64.b64decode(cipher_b64)",
-        "    expect=base64.b64encode(hmac.new(key,nonce+cipher,hashlib.sha256).digest()[:16]).decode()",
-        "    assert hmac.compare_digest(expect,tag)",
-        "    out=bytearray(); ctr=0",
-        "    while len(out)<len(cipher):",
+        'def open_result(enc):',
+        "    _,nb,tag,cb=enc.split(':',3); key=hashlib.sha256(API_KEY.encode()).digest()",
+        '    nonce=base64.b64decode(nb); cipher=base64.b64decode(cb)',
+        '    expect=base64.b64encode(hmac.new(key,nonce+cipher,hashlib.sha256).digest()[:16]).decode()',
+        "    assert hmac.compare_digest(expect,tag), 'bad result tag'",
+        '    out=bytearray(); ctr=0',
+        '    while len(out)<len(cipher):',
         "        ks=hashlib.sha256(key+nonce+ctr.to_bytes(4,'big')).digest(); ctr+=1",
-        "        out+=bytes(a^b for a,b in zip(cipher[len(out):],ks))",
-        "    return json.loads(bytes(out[:len(cipher)]).decode())",
-        "",
-        "নিরাপত্তা: key ফাঁস হলে প্রোফাইল → 🔑 API Key → 🔄 API key Reset করুন — পুরনোটা সাথে সাথে বন্ধ হয়ে নতুন key আসবে, বটের ইনবক্সেও জানানো হবে। বারবার Reset করা যাবে।",
+        '        out+=bytes(a^b for a,b in zip(cipher[len(out):],ks))',
+        '    return json.loads(bytes(out[:len(cipher)]).decode())',
+        "def call(action,product_id='',qty=1,plan='',option='',order_id='',buyer_details=None,request_id=None):",
+        '    rid=request_id or uuid.uuid4().hex[:20]; ts=int(time.time()); bd=buyer_details or []',
+        "    bd_hash=hashlib.sha256(json.dumps(bd,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()",
+        "    msg=f'{action}|{product_id}|{qty}|{plan}|{ts}|{rid}|{option}|{order_id}|{bd_hash}'",
+        '    sig=hmac.new(API_KEY.encode(),msg.encode(),hashlib.sha256).hexdigest()',
+        "    data={'v':2,'keyId':KEY_ID,'requestId':rid,'action':action,'productId':product_id,'qty':qty,",
+        "          'planLabel':plan,'option':option,'orderId':order_id,'buyerDetails':bd,'ts':ts,'signature':sig,'status':'pending'}",
+        '    requests.post(SB,headers={**H,\'Prefer\':\'resolution=merge-duplicates\'},json={\'collection\':\'devstore_apirequests\',\'id\':f\'"+str(key_id or "")+"_{rid}\',\'data\':data},timeout=30).raise_for_status()',
+        '    for _ in range(120):',
+        "        rows=requests.get(SB,headers=H,params={'select':'data','collection':'eq.devstore_apirequests','id':'eq.'+KEY_ID+'_'+rid},timeout=30).json()",
+        "        d=rows[0]['data'] if rows else {}",
+        "        if d.get('status')=='done': return open_result(d['resultEnc'])",
+        "        if d.get('status')=='error': raise RuntimeError(d.get('error'))",
+        '        time.sleep(1)',
+        "    raise TimeoutError('result আসেনি; একই request_id দিয়ে আবার check করুন, নতুন order দেবেন না')",
+        '# উদাহরণ:',
+        "# print(call('products'))",
+        "# print(call('balance'))",
+        "# print(call('buy','sellprod_xxx',qty=2))",
+        "# print(call('manual_buy','sellprod_xxx',qty=1,buyer_details=[{'key':'gmail','label':'জিমেল অ্যাড্রেস','value':'a@gmail.com'}]))",
+        "# print(call('developer_buy','prod_xxx',option='file'))  # বা option='host'",
+        "# print(call('order_status',order_id='ord_api_xxx'))",
+        '',
+        '================ JavaScript / Node complete code ================',
+        '// npm i node-fetch  (Node 18+ হলে fetch built-in)',
+        "const crypto=require('crypto');",
+        'const KEY_ID=process.env.MARKETNOVA_KEY_ID, API_KEY=process.env.MARKETNOVA_API_KEY;',
+        "const SB='https://vnlqhfikobekmbvoefup.supabase.co/rest/v1/devstore_docs';",
+        'const PUB=\'"+pub+"\';',
+        "const H={apikey:PUB,Authorization:'Bearer '+PUB,'Content-Type':'application/json'};",
+        "function stable(v){ if(Array.isArray(v)) return '['+v.map(stable).join(',')+']';",
+        "  if(v&&typeof v==='object') return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stable(v[k])).join(',')+'}';",
+        '  return JSON.stringify(v); }',
+        "function openResult(enc){ const [,nb,tag,cb]=enc.split(':');",
+        "  const key=crypto.createHash('sha256').update(API_KEY).digest();",
+        "  const nonce=Buffer.from(nb,'base64'), cipher=Buffer.from(cb,'base64');",
+        "  const expect=crypto.createHmac('sha256',key).update(Buffer.concat([nonce,cipher])).digest().subarray(0,16).toString('base64');",
+        "  if(expect!==tag) throw new Error('bad result tag');",
+        '  const out=Buffer.alloc(cipher.length); let ctr=0;',
+        '  while(ctr*32<cipher.length){ const c=Buffer.alloc(4); c.writeUInt32BE(ctr);',
+        "    const ks=crypto.createHash('sha256').update(Buffer.concat([key,nonce,c])).digest();",
+        '    for(let i=0;i<32&&ctr*32+i<cipher.length;i++) out[ctr*32+i]=cipher[ctr*32+i]^ks[i]; ctr++; }',
+        '  return JSON.parse(out.toString()); }',
+        "async function call(action,productId='',qty=1,plan='',option='',orderId='',buyerDetails=[],requestId){",
+        "  const rid=requestId||crypto.randomUUID().replaceAll('-','').slice(0,20), ts=Math.floor(Date.now()/1000);",
+        "  const bdHash=crypto.createHash('sha256').update(stable(buyerDetails)).digest('hex');",
+        "  const msg=[action,productId,qty,plan,ts,rid,option,orderId,bdHash].join('|');",
+        "  const signature=crypto.createHmac('sha256',API_KEY).update(msg).digest('hex');",
+        "  const data={v:2,keyId:KEY_ID,requestId:rid,action,productId,qty,planLabel:plan,option,orderId,buyerDetails,ts,signature,status:'pending'};",
+        "  await fetch(SB,{method:'POST',headers:{...H,Prefer:'resolution=merge-duplicates'},body:JSON.stringify({collection:'devstore_apirequests',id:KEY_ID+'_'+rid,data})});",
+        "  for(let i=0;i<120;i++){ const rows=await (await fetch(SB+'?select=data&collection=eq.devstore_apirequests&id=eq.'+KEY_ID+'_'+rid,{headers:H})).json();",
+        "    const d=rows[0]?.data||{}; if(d.status==='done') return openResult(d.resultEnc);",
+        "    if(d.status==='error') throw new Error(d.error); await new Promise(r=>setTimeout(r,1000)); }",
+        "  throw new Error('timeout; same requestId diye check korun'); }",
+        "// উদাহরণ: console.log(await call('products')); console.log(await call('buy','sellprod_xxx',2));",
+        '',
+        'Bot/Website/Mini App বানানোর নিয়ম:',
+        "- User আপনার bot/app-এ product বাছবে → আপনার server call('buy',...) করবে → items পেলে user-কে delivery দেবেন।",
+        "- Manual order হলে orderId save রাখুন, মাঝে মাঝে call('order_status',...) করে delivery হলে user-কে পাঠান।",
+        '- নিজের user-এর কাছ থেকে টাকা নেওয়া, নিজের দাম/লাভ, নিজের balance — এগুলো আপনার system; MarketNova balance থেকে wholesale দাম কাটবে।',
+        '- Error হলে টাকা কাটবে না: insufficient_balance, out_of_stock, below_min_qty, plan_not_found, buyer_details_required, bad_signature, stale_request।',
+        '- Key ফাঁস হলে প্রোফাইল → 🔑 API Key → Reset করুন। পুরনো key সাথে সাথে বন্ধ, নতুন key bot inbox-এও যাবে। বারবার Reset করা যাবে।',
     ])
 
 def _bot_token():
@@ -2935,6 +3140,138 @@ def _api_encrypt_to_client(client_pub, plain):
             {"kty":"EC","crv":"P-256","x":_b64u_encode(server_pub[0].to_bytes(32,"big")),
              "y":_b64u_encode(server_pub[1].to_bytes(32,"big"))})
 
+# --- Telegram initData validation split across hosts ---
+# Local stock host only has a Secure-Vault surrogate, NOT the real bot
+# token, so HMAC(initData) failed there (bad_init_data, user could not
+# reset). GitHub host has real BOT_TOKEN: it validates initData and
+# ECDSA-signs a proof; local host verifies proof with validator public
+# key (pinned locally on first sight) and only then reveals/resets.
+def _api_validator_priv():
+    tok=os.environ.get("BOT_TOKEN","").strip()
+    if not tok:
+        return None
+    return int.from_bytes(hmac.new(tok.encode(),b"api-validator-v1",hashlib.sha256).digest(),"big")%(_P256_N-1)+1
+
+def _p256_jwk(point):
+    return {"kty":"EC","crv":"P-256","x":_b64u_encode(point[0].to_bytes(32,"big")),
+            "y":_b64u_encode(point[1].to_bytes(32,"big"))}
+
+def _ensure_api_validator():
+    priv=_api_validator_priv()
+    if not priv:
+        return None
+    jwk=_p256_jwk(_p256_mul(priv,_P256_G))
+    try:
+        cur=fs_get("devstore_settings","apiValidatorServer") or {}
+        if cur.get("pubJwk")!=jwk:
+            fs_put("devstore_settings","apiValidatorServer",{"pubJwk":jwk,
+                   "updatedAt":datetime.now(timezone.utc).isoformat()})
+    except Exception:
+        log("api validator publish failed:\n"+traceback.format_exc())
+    return priv
+
+def _ecdsa_sign(priv,msg):
+    z=int.from_bytes(hashlib.sha256(msg).digest(),"big")
+    for ctr in range(100):
+        k=int.from_bytes(hmac.new(priv.to_bytes(32,"big"),
+            hashlib.sha256(msg).digest()+bytes([ctr]),hashlib.sha256).digest(),"big")%(_P256_N-1)+1
+        r=_p256_mul(k,_P256_G)[0]%_P256_N
+        if not r: continue
+        s=(pow(k,-1,_P256_N)*(z+r*priv))%_P256_N
+        if s:
+            if s>_P256_N//2: s=_P256_N-s
+            return r,s
+    raise RuntimeError("sign failed")
+
+def _ecdsa_verify(pub,msg,r,s):
+    if not pub or not (0<r<_P256_N and 0<s<_P256_N): return False
+    z=int.from_bytes(hashlib.sha256(msg).digest(),"big")
+    w=pow(s,-1,_P256_N); u1=(z*w)%_P256_N; u2=(r*w)%_P256_N
+    p=_p256_add(_p256_mul(u1,_P256_G),_p256_mul(u2,pub))
+    return bool(p and p[0]%_P256_N==r)
+
+def _api_proof_canonical(d):
+    return "|".join(str(d.get(k) or "") for k in
+        ("revealId","uid","tgId","keyId","action","nonce","ts"))
+
+def _api_validator_pub():
+    priv=_api_validator_priv()
+    if priv:
+        return _p256_mul(priv,_P256_G)
+    cur=fs_get("devstore_settings","apiValidatorServer") or {}
+    pub=_p256_pub_from_jwk(cur.get("pubJwk") or {})
+    if not pub:
+        return None
+    pin_path=os.path.join(os.path.dirname(os.path.abspath(__file__)),"api-validator-pub.json")
+    try:
+        if os.path.exists(pin_path):
+            pinned=json.load(open(pin_path))
+            if pinned!=cur.get("pubJwk"):
+                log("api validator pubkey mismatch vs local pin; refusing")
+                return None
+        else:
+            json.dump(cur.get("pubJwk"),open(pin_path,"w"))
+    except Exception:
+        log("api validator pin error:\n"+traceback.format_exc()); return None
+    return pub
+
+def process_api_reveal_validations():
+    """GitHub/token host: validate Telegram initData, sign proof."""
+    priv=_ensure_api_validator()
+    if not priv:
+        return 0
+    try:
+        revs=fs_query("devstore_apireveals",[("status","pending-validation")],None,limit=50)
+    except Exception:
+        return 0
+    done=0
+    for rev in revs:
+        try:
+            fs_put("devstore_apireveals",rev["id"],{"status":"validating"},
+                   mask=["status"],precondition_ut=rev["_ut"])
+        except Exception:
+            continue
+        def fail(err):
+            try: fs_put("devstore_apireveals",rev["id"],
+                {"status":"error","error":err,"authEnc":"","validatorEnc":""},
+                mask=["status","error","authEnc","validatorEnc"])
+            except Exception: pass
+        try:
+            client_pub=_p256_pub_from_jwk(rev.get("pubJwk") or {})
+            parts=str(rev.get("validatorEnc") or "").split(":")
+            if not client_pub or len(parts)!=4 or parts[0]!="api1":
+                fail("bad_auth"); continue
+            shared=_p256_mul(priv,client_pub)
+            derived=hashlib.sha256(shared[0].to_bytes(32,"big")).digest()
+            nonce=base64.b64decode(parts[1]); cipher=base64.b64decode(parts[3])
+            tag=base64.b64encode(hmac.new(derived,nonce+cipher,hashlib.sha256).digest()[:16]).decode()
+            if not hmac.compare_digest(tag,parts[2]):
+                fail("bad_auth"); continue
+            payload=json.loads(_xor_stream(derived,nonce,cipher).decode())
+            if abs(time.time()-int(payload.get("ts") or 0))>300:
+                fail("stale"); continue
+            user=_validate_init_data(payload.get("initData"))
+            if not user or str(user["id"])!=str(payload.get("tgId") or ""):
+                fail("bad_init_data"); continue
+            if str(payload.get("uid") or "")!=str(rev.get("uid") or "") or \
+               str(payload.get("keyId") or "")!=str(rev.get("keyId") or "") or \
+               str(payload.get("action") or "")!=str(rev.get("action") or ""):
+                fail("user_mismatch"); continue
+            proof={"revealId":rev["id"],"uid":payload.get("uid"),"tgId":str(user["id"]),
+                   "keyId":payload.get("keyId"),"action":payload.get("action"),
+                   "nonce":payload.get("nonce"),"ts":payload.get("ts")}
+            r,s=_ecdsa_sign(priv,_api_proof_canonical(proof).encode())
+            proof["r"]=_b64u_encode(r.to_bytes(32,"big"))
+            proof["s"]=_b64u_encode(s.to_bytes(32,"big"))
+            fs_put("devstore_apireveals",rev["id"],
+                   {"status":"validated","validationProof":proof,"validatorEnc":""},
+                   mask=["status","validationProof","validatorEnc"])
+            done+=1
+        except Exception:
+            log("api validation error:\n"+traceback.format_exc()); fail("server_error")
+    return done
+
+
 def process_api_reveals():
     """Direct key view/reset, no code. Client encrypts Telegram initData
     + ephemeral pubkey to this host's published P-256 key; initData HMAC
@@ -2960,8 +3297,11 @@ def process_api_reveals():
                     pass
         except Exception:
             pass
+    process_api_reveal_validations()
     try:
-        revs=fs_query("devstore_apireveals",[("status","pending")],None,limit=50)
+        revs=fs_query("devstore_apireveals",[("status","validated")],None,limit=50)
+        if os.environ.get("BOT_TOKEN","").strip():
+            revs+=fs_query("devstore_apireveals",[("status","pending")],None,limit=50)
     except Exception:
         return 0
     for rev in revs:
@@ -3006,10 +3346,26 @@ def process_api_reveals():
                 fail("stale"); continue
             if payload.get("pubJwk")!=rev.get("pubJwk"):
                 fail("bad_pubkey"); continue
-            user=_validate_init_data(payload.get("initData"))
-            if not user:
-                fail("bad_init_data"); continue
-            tg=str(user["id"])
+            proof=rev.get("validationProof") or {}
+            if proof:
+                expect={"revealId":rev["id"],"uid":payload.get("uid"),
+                        "tgId":str(payload.get("tgId") or ""),"keyId":payload.get("keyId"),
+                        "action":payload.get("action"),"nonce":payload.get("nonce"),
+                        "ts":payload.get("ts")}
+                pub=_api_validator_pub()
+                try:
+                    r=int.from_bytes(_b64u_decode(proof.get("r")),"big")
+                    ss=int.from_bytes(_b64u_decode(proof.get("s")),"big")
+                except Exception:
+                    r=ss=0
+                if any(str(proof.get(k) or "")!=str(v or "") for k,v in expect.items()) or not _ecdsa_verify(pub,_api_proof_canonical(proof).encode(),r,ss):
+                    fail("bad_validation_proof"); continue
+                tg=str(payload.get("tgId") or "")
+            else:
+                user=_validate_init_data(payload.get("initData"))
+                if not user:
+                    fail("bad_init_data"); continue
+                tg=str(user["id"])
             uid=str(payload.get("uid") or "")
             if not uid or str(payload.get("tgId") or "")!=tg:
                 fail("user_mismatch"); continue
@@ -3039,11 +3395,11 @@ def process_api_reveals():
                 fs_put("devstore_apiapps",uid,
                        {"keyHash":hashlib.sha256(api_key.encode()).hexdigest(),
                         "keyEnc":encrypt_piece(api_key),"keyDelivered":False,
-                        "apiNotifyPending":True,"keyNotifyReason":"reset",
+                        "apiNotifyPending":True,"apiAdminNotifyPending":True,"keyNotifyReason":"reset",
                         "resetAt":now.isoformat(),"updatedAt":now.isoformat(),
                         "lastApiAuthNonce":payload.get("nonce") or "",
                         "lastApiResetAt":now.isoformat()},
-                       mask=["keyHash","keyEnc","keyDelivered","apiNotifyPending",
+                       mask=["keyHash","keyEnc","keyDelivered","apiNotifyPending","apiAdminNotifyPending",
                              "keyNotifyReason","resetAt","updatedAt",
                              "lastApiAuthNonce","lastApiResetAt"],
                        precondition_ut=app["_ut"])
@@ -3070,61 +3426,107 @@ def process_api_reveals():
             fail("server_error")
     return done
 
+def _api_admin_text(app,reason):
+    heads={"submitted":"🔑 নতুন API key আবেদন এসেছে ভাই",
+           "approve":"✅ API key অ্যাপ্রুভ হয়েছে",
+           "reset":"🔄 API key Reset হয়েছে",
+           "reject":"❌ API key আবেদন রিজেক্ট হয়েছে",
+           "suspend":"⏸️ API key সাময়িক বন্ধ করা হয়েছে",
+           "revoke":"🚫 API key বাতিল করা হয়েছে"}
+    lines=[heads.get(reason,"🔑 API key আপডেট হয়েছে"),
+      "👤 %s (%s)"%(app.get("name") or app.get("userName") or "",app.get("tgUsername") or ""),
+      "🆔 ID: %s"%(app.get("tgId") or "")]
+    if app.get("channel"): lines.append("📢 চ্যানেল: %s"%app.get("channel"))
+    if app.get("whatsapp"): lines.append("💬 WhatsApp: %s"%app.get("whatsapp"))
+    if app.get("purpose"): lines.append("🎯 কারণ: %s"%app.get("purpose"))
+    if app.get("keyId"): lines.append("🔑 Key ID: %s"%app.get("keyId"))
+    lines.append("অ্যাডমিন প্যানেল → 🔑 API Key থেকে দেখুন।")
+    return chr(10).join(lines)
+
 def process_api_key_deliveries():
-    """Bot inbox notification for approve/reset/reject/suspend/revoke.
-    Approve/reset include copyable Key ID + secret + docs file. CAS claim
-    first so two hosts never send twice; plaintext only in the DM."""
-    if not stock_key():
-        return 0
+    """Bot inbox notify ALL sides: application submitted, approve,
+    reject, suspend, revoke, reset -> user AND admin. Separate CAS
+    flags per side so local+GitHub never double-send and one side
+    failing retries without repeating the other. Key+docs only to user,
+    only from stock-key host."""
     apps=[]
-    try:
-        apps+=fs_query("devstore_apiapps",[("apiNotifyPending","true")],None,limit=100)
-    except Exception:
-        pass
-    try:
-        for app in fs_query("devstore_apiapps",[("status","approved")],None,limit=100):
-            if not app.get("keyDelivered") and not app.get("apiNotifyPending"):
-                apps.append(app)
-    except Exception:
-        pass
+    for filt in ([("apiNotifyPending","true")],[("apiAdminNotifyPending","true")],
+                 [("status","pending")],[("status","approved")]):
+        try: apps+=fs_query("devstore_apiapps",filt,None,limit=100)
+        except Exception: pass
     sent=0; seen=set()
     for app in apps:
-        if app["id"] in seen:
-            continue
+        if app["id"] in seen: continue
         seen.add(app["id"])
+        reason=str(app.get("keyNotifyReason") or "")
+        status=app.get("status")
+        # Legacy/robust: pending application not yet notified, approved
+        # key not yet delivered -> queue both sides once.
+        legacy_user=legacy_admin=False
+        if status=="pending" and not app.get("applicationNotifiedFor"):
+            reason=reason or "submitted"; legacy_user=legacy_admin=True
+        if status=="approved" and not app.get("keyDelivered") and not app.get("apiNotifyPending"):
+            reason=reason or "approve"; legacy_user=True
+        user_pending=bool(app.get("apiNotifyPending")) or legacy_user
+        admin_pending=bool(app.get("apiAdminNotifyPending")) or legacy_admin
+        if not user_pending and not admin_pending:
+            continue
         tg=app.get("tgId")
         if not tg:
             tg=(fs_get("devstore_users",app["id"]) or {}).get("tgId")
-        if not tg:
-            continue
-        reason=str(app.get("keyNotifyReason") or "approve")
-        status=app.get("status")
         include_key=status in ("approved","suspended") and reason in ("approve","reset") and app.get("keyEnc")
+        # --- admin side (any host, no secret) ---
+        if admin_pending and ADMIN_TG_ID:
+            try:
+                fs_put("devstore_apiapps",app["id"],
+                       {"apiAdminNotifyPending":False,
+                        "applicationNotifiedFor":app.get("updatedAt") or app.get("createdAt") or "1"},
+                       mask=["apiAdminNotifyPending","applicationNotifiedFor"],
+                       precondition_ut=app["_ut"])
+                app=dict(app,apiAdminNotifyPending=False)
+                # refresh _ut for user claim
+                fresh=fs_get("devstore_apiapps",app["id"],fresh=True)
+                if fresh: app=fresh
+                if send_buyer_text(ADMIN_TG_ID,_api_admin_text(app,reason)):
+                    sent+=1; log("api admin notify sent reason=%s id=%s"%(reason,app["id"]))
+                else:
+                    fs_put("devstore_apiapps",app["id"],{"apiAdminNotifyPending":True},
+                           mask=["apiAdminNotifyPending"])
+            except Exception:
+                pass
+        # --- user side ---
+        if not user_pending or not tg:
+            continue
+        if include_key and not stock_key():
+            continue  # stock host will send key+docs; admin already notified
         api_key=decrypt_piece(app.get("keyEnc")) if include_key else None
         if include_key and not api_key:
             continue
-        if reason=="reset" and include_key:
-            head="🔄 আপনার API key Reset হয়েছে!\nপুরনো key বন্ধ, নতুন key নিচে।"
+        if reason=="submitted" or status=="pending":
+            text=("📨 আপনার API key আবেদন জমা হয়েছে!"+chr(10)+
+                  "অ্যাডমিন দেখছেন। অ্যাপ্রুভ বা রিজেক্ট হলেই এই বটেই জানিয়ে দেব।")
+        elif reason=="reset" and include_key:
+            text="🔄 আপনার API key Reset হয়েছে!"+chr(10)+"পুরনো key বন্ধ, নতুন key নিচে।"
         elif include_key:
-            head="🔑 আপনার API key অ্যাপ্রুভ হয়েছে!"
+            text="🔑 আপনার API key অ্যাপ্রুভ হয়েছে!"
         elif status=="suspended" or reason=="suspend":
-            head="⏸️ আপনার API key সাময়িক বন্ধ করা হয়েছে।"
+            text="⏸️ আপনার API key সাময়িক বন্ধ করা হয়েছে।"
         elif status=="revoked" or reason=="revoke":
-            head="🚫 আপনার API key বাতিল করা হয়েছে।"
+            text="🚫 আপনার API key বাতিল করা হয়েছে।"
         elif status=="rejected" or reason=="reject":
-            head="❌ আপনার API key আবেদন রিজেক্ট হয়েছে।"
+            text="❌ আপনার API key আবেদন রিজেক্ট হয়েছে।"
         else:
-            head="🔑 API key আপডেট হয়েছে।"
-        text=head
+            text="🔑 API key আপডেট হয়েছে।"
         if include_key:
-            text+=("\n\nKey ID (ট্যাপ করলেই কপি হবে):\n<code>"+str(app.get("keyId") or "")+"</code>\n\n"
-                   "API Key (secret, ট্যাপ করলেই কপি হবে):\n<code>"+api_key+"</code>\n\n"
+            text+=(chr(10)+chr(10)+"Key ID (ট্যাপ করলেই কপি হবে):"+chr(10)+"<code>"+str(app.get("keyId") or "")+"</code>"+chr(10)+chr(10)+
+                   "API Key (secret, ট্যাপ করলেই কপি হবে):"+chr(10)+"<code>"+api_key+"</code>"+chr(10)+chr(10)+
                    "⚠️ এই key কাউকে দেবেন না। প্রোফাইল → 🔑 API Key-তে key সরাসরি দেখা/কপি, "
                    "Reset আর ডকুমেন্ট ডাউনলোড/কপি করা যাবে।")
         try:
             fs_put("devstore_apiapps",app["id"],
-                   {"keyDelivered":True,"apiNotifyPending":False},
-                   mask=["keyDelivered","apiNotifyPending"],
+                   {"keyDelivered":True,"apiNotifyPending":False,
+                    "applicationNotifiedFor":app.get("updatedAt") or app.get("createdAt") or "1"},
+                   mask=["keyDelivered","apiNotifyPending","applicationNotifiedFor"],
                    precondition_ut=app["_ut"])
         except Exception:
             continue
@@ -3147,6 +3549,7 @@ def process_api_key_deliveries():
                 pass
     return sent
 
+
 def full_cycle():
     """Orders, notifications, heartbeat, voice, backup — every 5 minutes,
     each step isolated so one failure blocks nothing else."""
@@ -3159,6 +3562,7 @@ def full_cycle():
                      ("ensure_voice_intro", ensure_voice_intro),
                      ("publish_catalog", publish_catalog),
                      ("sheet_sync", sheet_sync_all),
+                     ("api_validate", process_api_reveal_validations),
                      ("api_keys", process_api_key_deliveries),
                      ("api_reveals", process_api_reveals),
                      ("api_requests", process_api_requests),
